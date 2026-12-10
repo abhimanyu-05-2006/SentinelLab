@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --sl-bg: #E8F1FE;
+    --sl-surface: #FFFFFF;
+    --sl-elevated: #EFF6FF;
+    --sl-border: #D6E4FF;
+    --sl-divider: #E2E8F0;
+    --sl-primary: #2563EB;
+    --sl-primary-hover: #1D4ED8;
+    --sl-primary-light: #EFF6FF;
+    --sl-primary-border: #BFDBFE;
+    --sl-primary-dark: #1E40AF;
+    --sl-success: #16A34A;
+    --sl-success-light: #F0FDF4;
+    --sl-success-border: #BBF7D0;
+    --sl-success-dark: #166534;
+    --sl-danger: #DC2626;
+    --sl-danger-light: #FEF2F2;
+    --sl-danger-border: #FECACA;
+    --sl-danger-dark: #991B1B;
+    --sl-text: #172033;
+    --sl-text-secondary: #475569;
+    --sl-text-muted: #94A3B8;
+  }
+
+  body {
+    background-color: #E8F1FE;
+    color: var(--sl-text);
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    text-wrap: balance;
+    letter-spacing: -0.015em;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible {
+    outline: 2px solid #2563EB;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-card {
+  background-color: #FFFFFF;
+  border: 1px solid #D6E4FF;
+  border-radius: 14px;
+  box-shadow: 0 2px 8px rgba(30, 64, 175, 0.05);
+}
+
+.sl-dot-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.22) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #DBEAFE;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #93C5FD;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #60A5FA;
+}

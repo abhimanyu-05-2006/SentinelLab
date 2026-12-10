@@ -1,0 +1,6 @@
+{
+  "name": "Prompt Injection Test Lab",
+  "description": "AI agent security testing platform for evaluating prompt injection defenses, tool allowlists, and human-in-the-loop approval controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
