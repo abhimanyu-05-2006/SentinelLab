@@ -60,10 +60,19 @@ const DEMO_ACCOUNTS: DemoAccountPreset[] = [
 
 interface AuthScreenProps {
   needsBootstrap: boolean;
+  sessionError?: string | null;
+  serverlessMissingSecret?: boolean;
+  onClearSessionError?: () => void;
   onAuthenticated: (payload: { user: UserAccount; permissions: Permission[] }) => void;
 }
 
-export function AuthScreen({ needsBootstrap, onAuthenticated }: AuthScreenProps) {
+export function AuthScreen({
+  needsBootstrap,
+  sessionError = null,
+  serverlessMissingSecret = false,
+  onClearSessionError,
+  onAuthenticated,
+}: AuthScreenProps) {
   const [mode, setMode] = useState<AuthMode>(needsBootstrap ? 'bootstrap' : 'login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('admin@sentinellab.demo');
@@ -80,6 +89,7 @@ export function AuthScreen({ needsBootstrap, onAuthenticated }: AuthScreenProps)
   const clearFeedback = () => {
     setError(null);
     setNotice(null);
+    onClearSessionError?.();
   };
 
   const applyDemoAccount = (preset: DemoAccountPreset) => {
@@ -369,10 +379,19 @@ export function AuthScreen({ needsBootstrap, onAuthenticated }: AuthScreenProps)
               </p>
             </div>
 
-            {error && (
+            {serverlessMissingSecret && !error && !sessionError && (
+              <div className="mb-5 flex items-start gap-2.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] p-3.5 text-xs text-[#1E40AF]">
+                <AlertCircle className="w-4 h-4 text-[#2563EB] shrink-0 mt-0.5" />
+                <span>
+                  Serverless config required: set <code className="font-mono font-semibold">SENTINELLAB_SESSION_SECRET</code> (16+ characters) in Vercel Environment Variables and redeploy so sessions stay valid across serverless containers.
+                </span>
+              </div>
+            )}
+
+            {(error || sessionError) && (
               <div className="mb-5 flex items-start gap-2.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] p-3.5 text-xs text-[#991B1B]">
                 <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
-                <span>{error}</span>
+                <span>{error || sessionError}</span>
               </div>
             )}
 

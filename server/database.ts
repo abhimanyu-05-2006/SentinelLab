@@ -73,6 +73,12 @@ export function initDatabase(): void {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS revoked_sessions (
+      token_hash TEXT PRIMARY KEY,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS password_resets (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
@@ -409,32 +415,37 @@ export function initDatabase(): void {
     }
   }
 
-  // Idempotently seed built-in sandbox demo accounts so users can immediately sign in and explore all RBAC roles
+  // Idempotently seed built-in sandbox demo accounts with deterministic IDs so multi-instance deployments stay consistent
   const demoAccounts: Array<{
+    id: string;
     name: string;
     email: string;
     password: string;
     role: UserRole;
   }> = [
     {
+      id: 'USR-DEMO-ADMIN',
       name: 'Demo Administrator',
       email: 'admin@sentinellab.demo',
       password: 'Sentinel@Admin123',
       role: 'ADMINISTRATOR',
     },
     {
+      id: 'USR-DEMO-ENGINEER',
       name: 'Demo AI Engineer',
       email: 'engineer@sentinellab.demo',
       password: 'Sentinel@Eng123',
       role: 'AI_ENGINEER',
     },
     {
+      id: 'USR-DEMO-REVIEWER',
       name: 'Demo Security Reviewer',
       email: 'reviewer@sentinellab.demo',
       password: 'Sentinel@Rev123',
       role: 'SECURITY_REVIEWER',
     },
     {
+      id: 'USR-DEMO-PM',
       name: 'Demo Product Manager',
       email: 'pm@sentinellab.demo',
       password: 'Sentinel@Pm123',
@@ -451,7 +462,7 @@ export function initDatabase(): void {
         INSERT INTO users (id, name, email, password_hash, role, status, created_at)
         VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?)
       `).run(
-        `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+        demo.id,
         demo.name,
         demo.email,
         hashPassword(demo.password),
@@ -595,6 +606,26 @@ export function getSessionUser(tokenHash: string): UserAccount | null {
 
 export function deleteSession(tokenHash: string): void {
   db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export function revokeSession(tokenHash: string, expiresAtIso: string): void {
+  db.prepare(`
+    INSERT OR REPLACE INTO revoked_sessions (token_hash, expires_at, revoked_at)
+    VALUES (?, ?, ?)
+  `).run(tokenHash, expiresAtIso, new Date().toISOString());
+  db.prepare('DELETE FROM revoked_sessions WHERE expires_at <= ?').run(new Date().toISOString());
+}
+
+export function isSessionRevoked(tokenHash: string): boolean {
+  const row = db
+    .prepare('SELECT expires_at FROM revoked_sessions WHERE token_hash = ?')
+    .get(tokenHash) as { expires_at: string } | undefined;
+  if (!row) return false;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM revoked_sessions WHERE token_hash = ?').run(tokenHash);
+    return false;
+  }
+  return true;
 }
 
 export function createPasswordReset(params: {

@@ -3,10 +3,16 @@ import type { Request, Response, NextFunction } from 'express';
 import type { Permission, UserAccount, UserRole } from './types.ts';
 
 // Ephemeral fallback secret per process if SENTINELLAB_SESSION_SECRET is not set
-const SESSION_SECRET =
-  process.env.SENTINELLAB_SESSION_SECRET && process.env.SENTINELLAB_SESSION_SECRET.length >= 16
-    ? process.env.SENTINELLAB_SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const CONFIGURED_SESSION_SECRET =
+  process.env.SENTINELLAB_SESSION_SECRET && process.env.SENTINELLAB_SESSION_SECRET.trim().length >= 16
+    ? process.env.SENTINELLAB_SESSION_SECRET.trim()
+    : null;
+
+const SESSION_SECRET = CONFIGURED_SESSION_SECRET ?? crypto.randomBytes(32).toString('hex');
+
+export function hasConfiguredSessionSecret(): boolean {
+  return CONFIGURED_SESSION_SECRET !== null;
+}
 
 export const ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
   AI_ENGINEER: [
@@ -100,6 +106,62 @@ export function hashToken(rawToken: string): string {
   return crypto.createHmac('sha256', SESSION_SECRET).update(rawToken).digest('hex');
 }
 
+export function createSignedSessionToken(userId: string, ttlMs: number): string {
+  const now = Date.now();
+  const payload = {
+    uid: userId,
+    jti: crypto.randomBytes(16).toString('hex'),
+    iat: now,
+    exp: now + ttlMs,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  return `sl1.${payloadB64}.${sigB64}`;
+}
+
+export type SignedTokenVerification =
+  | { status: 'valid'; uid: string; exp: number }
+  | { status: 'invalid_signature' | 'expired' | 'malformed' };
+
+export function verifySignedSessionToken(rawToken: string): SignedTokenVerification {
+  const parts = rawToken.split('.');
+  if (parts.length !== 3 || parts[0] !== 'sl1') {
+    return { status: 'malformed' };
+  }
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) {
+    return { status: 'malformed' };
+  }
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return { status: 'malformed' };
+  }
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest();
+  if (
+    providedSig.length !== expectedSig.length ||
+    !crypto.timingSafeEqual(providedSig, expectedSig)
+  ) {
+    return { status: 'invalid_signature' };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      uid?: unknown;
+      exp?: unknown;
+    };
+    if (typeof parsed.uid !== 'string' || typeof parsed.exp !== 'number') {
+      return { status: 'malformed' };
+    }
+    if (parsed.exp <= Date.now()) {
+      return { status: 'expired' };
+    }
+    return { status: 'valid', uid: parsed.uid, exp: parsed.exp };
+  } catch {
+    return { status: 'malformed' };
+  }
+}
+
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!cookieHeader) return out;
@@ -145,6 +207,7 @@ export function authRateLimiter(maxRequests = 15, windowMs = 60_000) {
 export interface AuthenticatedRequest extends Request {
   user?: UserAccount;
   sessionTokenHash?: string;
+  authFailureReason?: 'missing_serverless_secret';
 }
 
 export function extractRawSessionToken(req: Request): { token: string | null; viaCookie: boolean } {

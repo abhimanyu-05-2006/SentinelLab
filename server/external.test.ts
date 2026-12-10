@@ -302,3 +302,49 @@ test('End-to-end External AI Agent API lifecycle, credential redaction, RBAC, an
   });
   assert.equal(delRes.status, 200);
 });
+
+test('Signed session tokens support multi-instance verification and honor explicit logout revocation', async (t) => {
+  const apiServer = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => apiServer.once('listening', () => resolve()));
+  const apiAddr = apiServer.address() as { port: number };
+  const apiBase = `http://127.0.0.1:${apiAddr.port}`;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+  });
+
+  const loginRes = await fetch(`${apiBase}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'engineer@sentinellab.demo', password: 'Sentinel@Eng123' }),
+  });
+  assert.equal(loginRes.status, 200);
+  const loginBody = (await loginRes.json()) as { token: string; user: { id: string } };
+  assert.ok(loginBody.token.startsWith('sl1.'));
+  assert.equal(loginBody.user.id, 'USR-DEMO-ENGINEER');
+
+  // Tampered token rejected
+  const tamperedRes = await fetch(`${apiBase}/api/overview?range=all`, {
+    headers: { Authorization: `Bearer ${loginBody.token}x` },
+  });
+  assert.equal(tamperedRes.status, 401);
+
+  // Valid token accesses overview
+  const okRes = await fetch(`${apiBase}/api/overview?range=all`, {
+    headers: { Authorization: `Bearer ${loginBody.token}` },
+  });
+  assert.equal(okRes.status, 200);
+
+  // Logout revokes token so subsequent requests fail with 401
+  const logoutRes = await fetch(`${apiBase}/api/auth/logout`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${loginBody.token}`, 'X-Requested-With': 'SentinelLab' },
+  });
+  assert.equal(logoutRes.status, 200);
+
+  const afterLogoutRes = await fetch(`${apiBase}/api/overview?range=all`, {
+    headers: { Authorization: `Bearer ${loginBody.token}` },
+  });
+  assert.equal(afterLogoutRes.status, 401);
+});
+

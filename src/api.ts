@@ -33,13 +33,13 @@ import type {
 
 // In-memory session Bearer token (never persisted in localStorage/sessionStorage)
 let inMemoryBearerToken: string | null = null;
-let onUnauthorizedCallback: (() => void) | null = null;
+let onUnauthorizedCallback: ((reason?: string) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryBearerToken = token;
 }
 
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
+export function setUnauthorizedHandler(fn: ((reason?: string) => void) | null): void {
   onUnauthorizedCallback = fn;
 }
 
@@ -59,14 +59,14 @@ async function apiFetch<T>(url: string, init?: RequestInit, skipUnauthorizedHook
     headers,
   });
 
-  if (res.status === 401 && !skipUnauthorizedHook && onUnauthorizedCallback) {
-    inMemoryBearerToken = null;
-    onUnauthorizedCallback();
-  }
-
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || `Request failed with status ${res.status}`);
+    const message = body.error || `Request failed with status ${res.status}`;
+    if (res.status === 401 && !skipUnauthorizedHook && onUnauthorizedCallback) {
+      inMemoryBearerToken = null;
+      onUnauthorizedCallback(message);
+    }
+    throw new Error(message);
   }
   return res.json() as Promise<T>;
 }
@@ -103,11 +103,12 @@ export interface AuthSessionResponse {
 export const labApi = {
   // Authentication & Session
   getBootstrapStatus: () =>
-    apiFetch<{ needsBootstrap: boolean; envAdminConfigured: boolean; totalUsers: number }>(
-      '/api/auth/bootstrap-status',
-      undefined,
-      true
-    ),
+    apiFetch<{
+      needsBootstrap: boolean;
+      envAdminConfigured: boolean;
+      totalUsers: number;
+      serverlessMissingSessionSecret?: boolean;
+    }>('/api/auth/bootstrap-status', undefined, true),
   bootstrapAdmin: async (payload: {
     name: string;
     email: string;

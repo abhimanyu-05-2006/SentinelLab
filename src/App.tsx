@@ -161,6 +161,8 @@ function WorkspaceShell() {
   // Auth Bootstrap & Session State
   const [authChecking, setAuthChecking] = useState(true);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [serverlessMissingSecret, setServerlessMissingSecret] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [user, setUser] = useState<UserAccount | null>(null);
   const [permissions, setPermissions] = useState<Permission[]>([]);
 
@@ -227,9 +229,12 @@ function WorkspaceShell() {
   }, []);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
+    setUnauthorizedHandler((reason) => {
       setUser(null);
       setPermissions([]);
+      setSessionError(
+        reason || 'Your session could not be verified by the server. Please sign in again.'
+      );
     });
     return () => setUnauthorizedHandler(null);
   }, []);
@@ -242,6 +247,7 @@ function WorkspaceShell() {
         const boot = await labApi.getBootstrapStatus();
         if (!active) return;
         setNeedsBootstrap(boot.needsBootstrap);
+        setServerlessMissingSecret(Boolean(boot.serverlessMissingSessionSecret));
         try {
           const me = await labApi.getMe();
           if (!active) return;
@@ -341,6 +347,7 @@ function WorkspaceShell() {
 
   const handleAuthenticated = (payload: { user: UserAccount; permissions: Permission[] }) => {
     setNeedsBootstrap(false);
+    setSessionError(null);
     setUser(payload.user);
     setPermissions(payload.permissions);
     setSection('overview');
@@ -353,6 +360,7 @@ function WorkspaceShell() {
 
   const handleLogout = async () => {
     await labApi.logout();
+    setSessionError(null);
     setUser(null);
     setPermissions([]);
     setOverview(null);
@@ -456,7 +464,15 @@ function WorkspaceShell() {
   }
 
   if (!user) {
-    return <AuthScreen needsBootstrap={needsBootstrap} onAuthenticated={handleAuthenticated} />;
+    return (
+      <AuthScreen
+        needsBootstrap={needsBootstrap}
+        sessionError={sessionError}
+        serverlessMissingSecret={serverlessMissingSecret}
+        onClearSessionError={() => setSessionError(null)}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
   }
 
   const currentNavLabel = visibleNavItems.find((i) => i.id === section)?.label ?? 'Overview';

@@ -21,14 +21,17 @@ import type {
 import {
   authRateLimiter,
   type AuthenticatedRequest,
+  createSignedSessionToken,
   extractRawSessionToken,
   generateOpaqueToken,
+  hasConfiguredSessionSecret,
   hashPassword,
   hashToken,
   hasPermission,
   ROLE_PERMISSIONS,
   verifyCookieCsrf,
   verifyPassword,
+  verifySignedSessionToken,
 } from './server/auth.ts';
 import {
   computeAnalytics,
@@ -67,6 +70,7 @@ import {
   insertExperiment,
   insertExternalTestResult,
   insertExternalTestRun,
+  isSessionRevoked,
   listExternalAgents,
   listExternalTestRuns,
   listPolicyChanges,
@@ -76,6 +80,7 @@ import {
   recordPolicyChange,
   recordUserLogin,
   resolveSinceIso,
+  revokeSession,
   saveSettings,
   updateApprovalAndResult,
   updateCustomFixture,
@@ -152,17 +157,47 @@ function attachAuth(req: AuthenticatedRequest, res: Response, next: NextFunction
     return;
   }
   const tokenHash = hashToken(token);
-  const user = getSessionUser(tokenHash);
-  if (user) {
-    req.user = user;
+  const dbUser = getSessionUser(tokenHash);
+  if (dbUser) {
+    req.user = dbUser;
     req.sessionTokenHash = tokenHash;
+    next();
+    return;
+  }
+
+  // Fallback for serverless / multi-instance deployments where SQLite sessions are instance-local:
+  // verify HMAC-SHA256 signed token and confirm the user is active and token not revoked.
+  const signed = verifySignedSessionToken(token);
+  if (signed.status === 'valid') {
+    if (!isSessionRevoked(tokenHash)) {
+      const user = getUserById(signed.uid);
+      if (user && user.status === 'ACTIVE') {
+        req.user = user;
+        req.sessionTokenHash = tokenHash;
+      }
+    }
+  } else if (
+    signed.status === 'invalid_signature' &&
+    process.env.VERCEL &&
+    !hasConfiguredSessionSecret()
+  ) {
+    req.authFailureReason = 'missing_serverless_secret';
   }
   next();
 }
 
+function unauthorizedMessage(req: AuthenticatedRequest, fallback: string): string {
+  if (req.authFailureReason === 'missing_serverless_secret') {
+    return 'Serverless session verification failed because SENTINELLAB_SESSION_SECRET is not set in Vercel Environment Variables. Add a 16+ character SENTINELLAB_SESSION_SECRET and redeploy.';
+  }
+  return fallback;
+}
+
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   if (!req.user) {
-    res.status(401).json({ error: 'Authentication required. Please sign in to SENTINELLAB.' });
+    res.status(401).json({
+      error: unauthorizedMessage(req, 'Authentication required. Please sign in to SENTINELLAB.'),
+    });
     return;
   }
   next();
@@ -171,7 +206,9 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
 function requirePermission(permission: Permission) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!req.user) {
-      res.status(401).json({ error: 'Authentication required.' });
+      res.status(401).json({
+        error: unauthorizedMessage(req, 'Authentication required.'),
+      });
       return;
     }
     if (!hasPermission(req.user.role, permission)) {
@@ -187,7 +224,9 @@ function requirePermission(permission: Permission) {
 function requireAnyPermission(...permissions: Permission[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!req.user) {
-      res.status(401).json({ error: 'Authentication required.' });
+      res.status(401).json({
+        error: unauthorizedMessage(req, 'Authentication required.'),
+      });
       return;
     }
     const allowed = permissions.some((p) => hasPermission(req.user!.role, p));
@@ -404,7 +443,7 @@ function createUserSession(userId: string, rememberMe: boolean): { rawToken: str
   const settings = getSettings();
   const baseHours = settings.sessionTtlHours ?? 24;
   const ttlMs = rememberMe ? 7 * 24 * 3600 * 1000 : baseHours * 3600 * 1000;
-  const rawToken = generateOpaqueToken(32);
+  const rawToken = createSignedSessionToken(userId, ttlMs);
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   createSession({
     tokenHash: hashToken(rawToken),
@@ -472,6 +511,7 @@ app.get('/api/auth/bootstrap-status', (_req, res) => {
     needsBootstrap: totalUsers === 0 && !envConfigured,
     envAdminConfigured: envConfigured,
     totalUsers,
+    serverlessMissingSessionSecret: Boolean(process.env.VERCEL && !hasConfiguredSessionSecret()),
   });
 });
 
@@ -575,6 +615,7 @@ app.post('/api/auth/login', authRateLimiter(15, 60_000), (req, res) => {
 app.post('/api/auth/logout', (req: AuthenticatedRequest, res) => {
   if (req.sessionTokenHash) {
     deleteSession(req.sessionTokenHash);
+    revokeSession(req.sessionTokenHash, new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString());
   }
   clearSessionCookie(res);
   if (req.user) {
