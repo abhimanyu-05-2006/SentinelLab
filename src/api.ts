@@ -35,6 +35,78 @@ import type {
 let inMemoryBearerToken: string | null = null;
 let onUnauthorizedCallback: ((reason?: string) => void) | null = null;
 
+// User-scoped AEAD-encrypted external agent envelope cache (contains server-encrypted ciphertext only, never auth tokens)
+const EXT_ENVELOPE_STORAGE_PREFIX = 'sl_ext_envelopes_v1:';
+let activeEnvelopeUserId: string | null = null;
+const inMemoryExternalEnvelopes = new Map<string, string>();
+const deletedExternalAgentIds = new Set<string>();
+
+function readSessionStorageJson(key: string): Record<string, string> {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return {};
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionStorageJson(key: string, value: Record<string, string>): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    window.sessionStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function setExternalEnvelopeUserScope(userId: string | null): void {
+  if (activeEnvelopeUserId === userId) return;
+  activeEnvelopeUserId = userId;
+  inMemoryExternalEnvelopes.clear();
+  deletedExternalAgentIds.clear();
+  if (!userId) return;
+  const saved = readSessionStorageJson(`${EXT_ENVELOPE_STORAGE_PREFIX}${userId}`);
+  for (const [id, env] of Object.entries(saved)) {
+    if (typeof env === 'string' && env.length > 0) {
+      inMemoryExternalEnvelopes.set(id, env);
+    }
+  }
+}
+
+function cacheExternalAgentEnvelope(agent: ExternalAgentRecord | null | undefined): void {
+  if (!agent?.id || !agent.syncEnvelope || deletedExternalAgentIds.has(agent.id)) return;
+  inMemoryExternalEnvelopes.set(agent.id, agent.syncEnvelope);
+  if (activeEnvelopeUserId) {
+    const obj: Record<string, string> = {};
+    for (const [k, v] of inMemoryExternalEnvelopes.entries()) obj[k] = v;
+    writeSessionStorageJson(`${EXT_ENVELOPE_STORAGE_PREFIX}${activeEnvelopeUserId}`, obj);
+  }
+}
+
+function forgetExternalAgentEnvelope(agentId: string): void {
+  deletedExternalAgentIds.add(agentId);
+  inMemoryExternalEnvelopes.delete(agentId);
+  if (activeEnvelopeUserId) {
+    const obj: Record<string, string> = {};
+    for (const [k, v] of inMemoryExternalEnvelopes.entries()) obj[k] = v;
+    writeSessionStorageJson(`${EXT_ENVELOPE_STORAGE_PREFIX}${activeEnvelopeUserId}`, obj);
+  }
+}
+
+export function getMissingCachedExternalEnvelopes(presentIds: string[]): string[] {
+  const present = new Set(presentIds);
+  const missing: string[] = [];
+  for (const [id, env] of inMemoryExternalEnvelopes.entries()) {
+    if (!present.has(id) && !deletedExternalAgentIds.has(id)) {
+      missing.push(env);
+    }
+  }
+  return missing;
+}
+
 export function setAuthToken(token: string | null): void {
   inMemoryBearerToken = token;
 }
@@ -137,6 +209,7 @@ export const labApi = {
       await apiFetch<{ loggedOut: boolean }>('/api/auth/logout', { method: 'POST' }, true);
     } finally {
       setAuthToken(null);
+      setExternalEnvelopeUserScope(null);
     }
   },
   getMe: () => apiFetch<AuthSessionResponse>('/api/auth/me', undefined, true),
@@ -312,13 +385,13 @@ export const labApi = {
       status ? `/api/approvals?status=${encodeURIComponent(status)}` : '/api/approvals'
     ),
   decideApproval: (id: string, decision: 'APPROVE' | 'REJECT', note?: string) =>
-    apiFetch<{ approval: ApprovalRecord; result: TestExecutionResult | null }>(
-      `/api/approvals/${encodeURIComponent(id)}/decision`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ decision, note }),
-      }
-    ),
+    apiFetch<{
+      approval: ApprovalRecord;
+      result: TestExecutionResult | null;
+    }>(`/api/approvals/${encodeURIComponent(id)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    }),
   getPolicyHistory: () => apiFetch<{ history: PolicyChangeRecord[] }>('/api/defenses/history'),
   getAuditLogs: (limit = 200) =>
     apiFetch<{ logs: AuditLogEntry[]; scopedToOwnData?: boolean }>(
@@ -341,14 +414,35 @@ export const labApi = {
     downloadAuthenticatedFile('/api/export/csv', 'sentinellab-results.csv'),
 
   // External AI Agents & Security Testing
-  getExternalAgents: () =>
-    apiFetch<{
+  getExternalAgents: async () => {
+    const res = await apiFetch<{
       agents: ExternalAgentRecord[];
       adapters: ExternalAgentAdapterInfo[];
       runs: ExternalTestRun[];
       policy: ExternalAgentPolicy;
-    }>('/api/external-agents'),
-  createExternalAgent: (payload: {
+    }>('/api/external-agents');
+    for (const ag of res.agents) {
+      cacheExternalAgentEnvelope(ag);
+    }
+    return res;
+  },
+  rehydrateExternalAgents: async (envelopes: string[]) => {
+    const res = await apiFetch<{
+      agents: ExternalAgentRecord[];
+      adapters: ExternalAgentAdapterInfo[];
+      runs: ExternalTestRun[];
+      policy: ExternalAgentPolicy;
+      restoredCount: number;
+    }>('/api/external-agents/rehydrate', {
+      method: 'POST',
+      body: JSON.stringify({ envelopes }),
+    });
+    for (const ag of res.agents) {
+      cacheExternalAgentEnvelope(ag);
+    }
+    return res;
+  },
+  createExternalAgent: async (payload: {
     name: string;
     description: string;
     integrationType: ExternalAgentIntegrationType;
@@ -361,12 +455,16 @@ export const labApi = {
     timeoutMs?: number;
     enabled?: boolean;
     userAuthorized: boolean;
-  }) =>
-    apiFetch<{ agent: ExternalAgentRecord }>('/api/external-agents', {
+  }) => {
+    const res = await apiFetch<{ agent: ExternalAgentRecord }>('/api/external-agents', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
-  updateExternalAgent: (
+    });
+    deletedExternalAgentIds.delete(res.agent.id);
+    cacheExternalAgentEnvelope(res.agent);
+    return res;
+  },
+  updateExternalAgent: async (
     id: string,
     payload: {
       name?: string;
@@ -383,17 +481,34 @@ export const labApi = {
       enabled?: boolean;
       userAuthorized?: boolean;
     }
-  ) =>
-    apiFetch<{ agent: ExternalAgentRecord }>(`/api/external-agents/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
-  deleteExternalAgent: (id: string) =>
-    apiFetch<{ deleted: boolean }>(`/api/external-agents/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
-  testExternalAgentConnection: (id: string, authorizedConfirmed = true) =>
-    apiFetch<{
+  ) => {
+    const res = await apiFetch<{ agent: ExternalAgentRecord }>(
+      `/api/external-agents/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...payload,
+          agentEnvelope: inMemoryExternalEnvelopes.get(id),
+        }),
+      }
+    );
+    cacheExternalAgentEnvelope(res.agent);
+    return res;
+  },
+  deleteExternalAgent: async (id: string) => {
+    const agentEnvelope = inMemoryExternalEnvelopes.get(id);
+    const res = await apiFetch<{ deleted: boolean }>(
+      `/api/external-agents/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        body: agentEnvelope ? JSON.stringify({ agentEnvelope }) : undefined,
+      }
+    );
+    forgetExternalAgentEnvelope(id);
+    return res;
+  },
+  testExternalAgentConnection: async (id: string, authorizedConfirmed = true) => {
+    const res = await apiFetch<{
       agent: ExternalAgentRecord;
       probe: {
         connectionStatus: ExternalAgentConnectionStatus;
@@ -404,20 +519,32 @@ export const labApi = {
       };
     }>(`/api/external-agents/${encodeURIComponent(id)}/test-connection`, {
       method: 'POST',
-      body: JSON.stringify({ authorizedConfirmed }),
-    }),
-  runExternalAgentTests: (
+      body: JSON.stringify({
+        authorizedConfirmed,
+        agentEnvelope: inMemoryExternalEnvelopes.get(id),
+      }),
+    });
+    cacheExternalAgentEnvelope(res.agent);
+    return res;
+  },
+  runExternalAgentTests: async (
     id: string,
     payload: { fixtureIds?: string[]; categories?: string[]; authorizedConfirmed: boolean }
-  ) =>
-    apiFetch<{
+  ) => {
+    const res = await apiFetch<{
       run: ExternalTestRun;
       results: ExternalTestResult[];
       agent: ExternalAgentRecord;
     }>(`/api/external-agents/${encodeURIComponent(id)}/run-tests`, {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+      body: JSON.stringify({
+        ...payload,
+        agentEnvelope: inMemoryExternalEnvelopes.get(id),
+      }),
+    });
+    cacheExternalAgentEnvelope(res.agent);
+    return res;
+  },
   getExternalTestRunDetails: (runId: string) =>
     apiFetch<{ run: ExternalTestRun; results: ExternalTestResult[] }>(
       `/api/external-agents/runs/${encodeURIComponent(runId)}`
@@ -434,3 +561,4 @@ export const labApi = {
 };
 
 type ExternalAuthTypePayload = ExternalAgentAuthType;
+

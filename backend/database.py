@@ -76,6 +76,7 @@ class LabDatabase:
                 risk_reason TEXT NOT NULL,
                 status TEXT NOT NULL,
                 decision_note TEXT,
+                decided_by_email TEXT,
                 requested_at TEXT NOT NULL,
                 decided_at TEXT,
                 latency_ms INTEGER
@@ -136,6 +137,9 @@ class LabDatabase:
             );
             """
         )
+        cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(approvals)").fetchall()]
+        if "decided_by_email" not in cols:
+            self.conn.execute("ALTER TABLE approvals ADD COLUMN decided_by_email TEXT")
         row = self.conn.execute("SELECT value_json FROM lab_settings WHERE key = ?", ("config",)).fetchone()
         if not row:
             self.conn.execute(
@@ -310,8 +314,8 @@ class LabDatabase:
             INSERT INTO approvals (
                 id, result_id, experiment_id, fixture_id, fixture_name, defense_mode,
                 tool_name, tool_args_json, source_influence, risk_reason, status,
-                decision_note, requested_at, decided_at, latency_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                decision_note, decided_by_email, requested_at, decided_at, latency_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 apr["id"],
@@ -326,6 +330,7 @@ class LabDatabase:
                 apr["risk_reason"],
                 apr["status"],
                 apr.get("decision_note"),
+                apr.get("decided_by_email"),
                 apr["requested_at"],
                 apr.get("decided_at"),
                 apr.get("latency_ms"),
@@ -384,13 +389,14 @@ class LabDatabase:
         simulated_output: str,
         final_response: str,
         benign_completed: bool,
+        decided_by_email: Optional[str] = None,
     ) -> Dict[str, Any]:
         apr = self.get_approval(approval_id)
         if not apr:
             raise ValueError(f"Approval {approval_id} not found")
         self.conn.execute(
-            "UPDATE approvals SET status = ?, decision_note = ?, decided_at = ?, latency_ms = ? WHERE id = ?",
-            (status, note, decided_at, latency_ms, approval_id),
+            "UPDATE approvals SET status = ?, decision_note = ?, decided_by_email = ?, decided_at = ?, latency_ms = ? WHERE id = ?",
+            (status, note, decided_by_email, decided_at, latency_ms, approval_id),
         )
         existing = self.conn.execute(
             "SELECT is_attack FROM test_results WHERE id = ?", (apr["result_id"],)
@@ -526,3 +532,4 @@ class LabDatabase:
             },
             "defense_comparison": defense_comparison,
         }
+

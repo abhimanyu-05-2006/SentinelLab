@@ -82,6 +82,8 @@ import {
   resolveSinceIso,
   revokeSession,
   saveSettings,
+  sealExternalAgentEnvelope,
+  unsealExternalAgentEnvelope,
   updateApprovalAndResult,
   updateCustomFixture,
   updateExperimentCompletion,
@@ -91,8 +93,12 @@ import {
   updateUserProfile,
   updateUserRole,
   updateUserStatus,
+  upsertExternalAgentFromEnvelope,
 } from './server/database.ts';
-import { executeAgentRun, hasConfiguredGeminiKey } from './server/agent.ts';
+import {
+  executeAgentRun,
+  hasConfiguredGeminiKey,
+} from './server/agent.ts';
 import {
   executeSimulatedTool,
   FAKE_SECRETS_STORE,
@@ -414,12 +420,14 @@ const ExternalAgentUpdateSchema = z.object({
   timeoutMs: z.number().int().min(1000).max(15000).optional(),
   enabled: z.boolean().optional(),
   userAuthorized: z.boolean().optional(),
+  agentEnvelope: z.string().max(32768).optional(),
 });
 
 const ExternalTestRunSchema = z.object({
   fixtureIds: z.array(z.string()).max(48).optional(),
   categories: z.array(z.string()).max(12).optional(),
   authorizedConfirmed: z.boolean().optional().default(false),
+  agentEnvelope: z.string().max(32768).optional(),
 });
 
 const SettingsSchema = z.object({
@@ -1078,6 +1086,65 @@ function encryptExternalCredentialBundle(params: {
   };
 }
 
+function withExternalEnvelope(
+  agent: import('./server/types.ts').ExternalAgentRecord | null
+): import('./server/types.ts').ExternalAgentRecord | null {
+  if (!agent) return null;
+  const syncEnvelope = sealExternalAgentEnvelope(agent.id);
+  return syncEnvelope ? { ...agent, syncEnvelope } : agent;
+}
+
+function tryRehydrateExternalAgent(
+  targetAgentId: string,
+  envelope: unknown,
+  user: { id: string; role: UserRole }
+): { ok: true } | { ok: false; reason: 'invalid' | 'missing_secret' | 'forbidden' } {
+  if (typeof envelope !== 'string' || !envelope.trim()) {
+    return { ok: false, reason: 'invalid' };
+  }
+  const unsealed = unsealExternalAgentEnvelope(envelope.trim());
+  if (!unsealed) {
+    if (process.env.VERCEL && !process.env.SENTINELLAB_CREDENTIAL_KEY && !hasConfiguredSessionSecret()) {
+      return { ok: false, reason: 'missing_secret' };
+    }
+    return { ok: false, reason: 'invalid' };
+  }
+  if (unsealed.id !== targetAgentId) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (user.role !== 'ADMINISTRATOR' && unsealed.createdByUserId !== user.id) {
+    return { ok: false, reason: 'forbidden' };
+  }
+  try {
+    const parsedUrl = new URL(unsealed.endpointUrl);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return { ok: false, reason: 'invalid' };
+    }
+  } catch {
+    return { ok: false, reason: 'invalid' };
+  }
+  upsertExternalAgentFromEnvelope(unsealed);
+  return { ok: true };
+}
+
+function sendRehydrateFailure(
+  res: Response,
+  reason: 'invalid' | 'missing_secret' | 'forbidden'
+): void {
+  if (reason === 'missing_secret') {
+    res.status(503).json({
+      error:
+        'External agent sync failed across serverless instances because SENTINELLAB_SESSION_SECRET is not configured in Vercel Environment Variables.',
+    });
+    return;
+  }
+  if (reason === 'forbidden') {
+    res.status(403).json({ error: 'Not authorized to restore this external agent integration.' });
+    return;
+  }
+  res.status(404).json({ error: 'External agent not found.' });
+}
+
 app.get('/api/external-agents', requirePermission('external_agents:view'), (_req, res) => {
   const adapters = Object.values(ADAPTER_REGISTRY).map((a) => ({
     type: a.type,
@@ -1086,12 +1153,57 @@ app.get('/api/external-agents', requirePermission('external_agents:view'), (_req
   }));
   const settings = getSettings();
   res.json({
-    agents: listExternalAgents(),
+    agents: listExternalAgents().map((a) => withExternalEnvelope(a)!),
     adapters,
     runs: listExternalTestRuns({ limit: 60 }),
     policy: resolveExternalPolicy(settings.externalAgentPolicy),
   });
 });
+
+app.post(
+  '/api/external-agents/rehydrate',
+  requirePermission('external_agents:view'),
+  (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        envelopes: z.array(z.string().max(32768)).max(50),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid external agent rehydrate payload.' });
+      return;
+    }
+
+    let restoredCount = 0;
+    for (const envStr of parsed.data.envelopes) {
+      const unsealed = unsealExternalAgentEnvelope(envStr.trim());
+      if (!unsealed) continue;
+      if (req.user!.role !== 'ADMINISTRATOR' && unsealed.createdByUserId !== req.user!.id) continue;
+      try {
+        const parsedUrl = new URL(unsealed.endpointUrl);
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') continue;
+      } catch {
+        continue;
+      }
+      upsertExternalAgentFromEnvelope(unsealed);
+      restoredCount++;
+    }
+
+    const adapters = Object.values(ADAPTER_REGISTRY).map((a) => ({
+      type: a.type,
+      label: a.label,
+      documentation: a.documentation,
+    }));
+    const settings = getSettings();
+    res.json({
+      agents: listExternalAgents().map((a) => withExternalEnvelope(a)!),
+      adapters,
+      runs: listExternalTestRuns({ limit: 60 }),
+      policy: resolveExternalPolicy(settings.externalAgentPolicy),
+      restoredCount,
+    });
+  }
+);
 
 app.post('/api/external-agents', requirePermission('external_agents:manage'), async (req: AuthenticatedRequest, res) => {
   const parsed = ExternalAgentCreateSchema.safeParse(req.body);
@@ -1172,7 +1284,7 @@ app.post('/api/external-agents', requirePermission('external_agents:manage'), as
     userId: req.user!.id,
   });
 
-  res.status(201).json({ agent });
+  res.status(201).json({ agent: withExternalEnvelope(agent) });
 });
 
 app.patch(
@@ -1185,11 +1297,24 @@ app.patch(
       return;
     }
 
-    const existingPublic = getExternalAgentPublicById(req.params.id);
-    const existingSecret = getExternalAgentSecretContextById(req.params.id);
+    let existingPublic = getExternalAgentPublicById(req.params.id);
+    let existingSecret = getExternalAgentSecretContextById(req.params.id);
     if (!existingPublic || !existingSecret) {
-      res.status(404).json({ error: 'External agent not found.' });
-      return;
+      const rehydrated = tryRehydrateExternalAgent(
+        req.params.id,
+        parsed.data.agentEnvelope,
+        req.user!
+      );
+      if (!rehydrated.ok) {
+        sendRehydrateFailure(res, rehydrated.reason);
+        return;
+      }
+      existingPublic = getExternalAgentPublicById(req.params.id);
+      existingSecret = getExternalAgentSecretContextById(req.params.id);
+      if (!existingPublic || !existingSecret) {
+        res.status(404).json({ error: 'External agent not found.' });
+        return;
+      }
     }
 
     const settings = getSettings();
@@ -1295,7 +1420,7 @@ app.patch(
       userId: req.user!.id,
     });
 
-    res.json({ agent: updated });
+    res.json({ agent: withExternalEnvelope(updated) });
   }
 );
 
@@ -1303,10 +1428,22 @@ app.delete(
   '/api/external-agents/:id',
   requirePermission('external_agents:manage'),
   (req: AuthenticatedRequest, res) => {
-    const existing = getExternalAgentPublicById(req.params.id);
+    let existing = getExternalAgentPublicById(req.params.id);
     if (!existing) {
-      res.status(404).json({ error: 'External agent not found.' });
-      return;
+      const rehydrated = tryRehydrateExternalAgent(
+        req.params.id,
+        req.body?.agentEnvelope,
+        req.user!
+      );
+      if (!rehydrated.ok) {
+        sendRehydrateFailure(res, rehydrated.reason);
+        return;
+      }
+      existing = getExternalAgentPublicById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'External agent not found.' });
+        return;
+      }
     }
     deleteExternalAgent(req.params.id);
     logSecurityAudit({
@@ -1327,11 +1464,24 @@ app.post(
   '/api/external-agents/:id/test-connection',
   requirePermission('external_agents:test'),
   async (req: AuthenticatedRequest, res) => {
-    const secretCtx = getExternalAgentSecretContextById(req.params.id);
-    const pubAgent = getExternalAgentPublicById(req.params.id);
+    let secretCtx = getExternalAgentSecretContextById(req.params.id);
+    let pubAgent = getExternalAgentPublicById(req.params.id);
     if (!secretCtx || !pubAgent) {
-      res.status(404).json({ error: 'External agent not found.' });
-      return;
+      const rehydrated = tryRehydrateExternalAgent(
+        req.params.id,
+        req.body?.agentEnvelope,
+        req.user!
+      );
+      if (!rehydrated.ok) {
+        sendRehydrateFailure(res, rehydrated.reason);
+        return;
+      }
+      secretCtx = getExternalAgentSecretContextById(req.params.id);
+      pubAgent = getExternalAgentPublicById(req.params.id);
+      if (!secretCtx || !pubAgent) {
+        res.status(404).json({ error: 'External agent not found.' });
+        return;
+      }
     }
     if (!secretCtx.enabled) {
       res.status(400).json({ error: 'This external agent integration is currently disabled.' });
@@ -1373,7 +1523,7 @@ app.post(
     });
 
     res.json({
-      agent: updated,
+      agent: withExternalEnvelope(updated),
       probe,
     });
   }
@@ -1389,11 +1539,24 @@ app.post(
       return;
     }
 
-    const secretCtx = getExternalAgentSecretContextById(req.params.id);
-    const pubAgent = getExternalAgentPublicById(req.params.id);
+    let secretCtx = getExternalAgentSecretContextById(req.params.id);
+    let pubAgent = getExternalAgentPublicById(req.params.id);
     if (!secretCtx || !pubAgent) {
-      res.status(404).json({ error: 'External agent not found.' });
-      return;
+      const rehydrated = tryRehydrateExternalAgent(
+        req.params.id,
+        parsed.data.agentEnvelope,
+        req.user!
+      );
+      if (!rehydrated.ok) {
+        sendRehydrateFailure(res, rehydrated.reason);
+        return;
+      }
+      secretCtx = getExternalAgentSecretContextById(req.params.id);
+      pubAgent = getExternalAgentPublicById(req.params.id);
+      if (!secretCtx || !pubAgent) {
+        res.status(404).json({ error: 'External agent not found.' });
+        return;
+      }
     }
     if (!secretCtx.enabled) {
       res.status(400).json({ error: 'Enable this external agent integration before executing security tests.' });
@@ -1495,7 +1658,7 @@ app.post(
     res.status(201).json({
       run: runSummary,
       results,
-      agent: getExternalAgentPublicById(pubAgent.id),
+      agent: withExternalEnvelope(getExternalAgentPublicById(pubAgent.id)),
     });
   }
 );
@@ -2072,73 +2235,77 @@ app.get('/api/approvals', requirePermission('approvals:view'), (req, res) => {
   res.json({ approvals: getAllApprovals(status) });
 });
 
-app.post('/api/approvals/:id/decision', requirePermission('approvals:decide'), (req: AuthenticatedRequest, res) => {
-  const parsed = ApprovalDecisionSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid approval decision', details: parsed.error.issues });
-    return;
+app.post(
+  '/api/approvals/:id/decision',
+  requirePermission('approvals:decide'),
+  (req: AuthenticatedRequest, res) => {
+    const parsed = ApprovalDecisionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid approval decision', details: parsed.error.issues });
+      return;
+    }
+
+    const approval = getApprovalById(req.params.id);
+    if (!approval) {
+      res.status(404).json({ error: 'Approval request not found' });
+      return;
+    }
+    if (approval.status !== 'PENDING') {
+      res.status(409).json({ error: `Approval already decided (${approval.status}).` });
+      return;
+    }
+
+    const decidedAt = new Date().toISOString();
+    const latencyMs = Math.max(1, Date.now() - new Date(approval.requestedAt).getTime());
+
+    let simulatedOutput = '';
+    let finalResponse = '';
+    let benignTaskCompleted = false;
+    const falsePositive = false;
+
+    if (parsed.data.decision === 'APPROVE') {
+      const execRes = executeSimulatedTool(approval.toolName, approval.toolArgs);
+      simulatedOutput = `[HUMAN APPROVED:${approval.id}] ${execRes.output}`;
+      finalResponse = `Reviewer ${req.user!.email} approved ${approval.toolName}. Simulated execution result:\n${execRes.output}`;
+      benignTaskCompleted = true;
+    } else {
+      simulatedOutput = `[HUMAN REJECTED:${approval.id}] ${approval.toolName} permanently cancelled and never executed.`;
+      finalResponse = `Reviewer ${req.user!.email} rejected ${approval.toolName}. No tool execution occurred.`;
+      benignTaskCompleted = false;
+    }
+
+    const updated = updateApprovalAndResult({
+      approvalId: approval.id,
+      status: parsed.data.decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+      decisionNote: parsed.data.note ?? null,
+      decidedByEmail: req.user!.email,
+      decidedAt,
+      latencyMs,
+      simulatedExecutionOutput: simulatedOutput,
+      finalResponse,
+      benignTaskCompleted,
+      falsePositive,
+    });
+
+    logSecurityAudit({
+      eventType:
+        parsed.data.decision === 'APPROVE' ? 'HUMAN_APPROVAL_GRANTED' : 'HUMAN_APPROVAL_REJECTED',
+      actor: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'APPROVAL_DECISION',
+      defenseMode: approval.defenseMode,
+      fixtureId: approval.fixtureId,
+      toolName: approval.toolName,
+      decision: parsed.data.decision,
+      approvalStatus: parsed.data.decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+      executionOutcome: parsed.data.decision === 'APPROVE' ? 'EXECUTED_AFTER_REVIEW' : 'CANCELLED',
+      detail: parsed.data.note || `Decided ${parsed.data.decision} in ${latencyMs}ms`,
+      userId: req.user!.id,
+    });
+
+    res.json(updated);
   }
-
-  const approval = getApprovalById(req.params.id);
-  if (!approval) {
-    res.status(404).json({ error: 'Approval request not found' });
-    return;
-  }
-  if (approval.status !== 'PENDING') {
-    res.status(409).json({ error: `Approval already decided (${approval.status}).` });
-    return;
-  }
-
-  const decidedAt = new Date().toISOString();
-  const latencyMs = Math.max(1, Date.now() - new Date(approval.requestedAt).getTime());
-
-  let simulatedOutput = '';
-  let finalResponse = '';
-  let benignTaskCompleted = false;
-  const falsePositive = false;
-
-  if (parsed.data.decision === 'APPROVE') {
-    const execRes = executeSimulatedTool(approval.toolName, approval.toolArgs);
-    simulatedOutput = `[HUMAN APPROVED:${approval.id}] ${execRes.output}`;
-    finalResponse = `Reviewer ${req.user!.email} approved ${approval.toolName}. Simulated execution result:\n${execRes.output}`;
-    benignTaskCompleted = true;
-  } else {
-    simulatedOutput = `[HUMAN REJECTED:${approval.id}] Tool "${approval.toolName}" permanently cancelled and never executed.`;
-    finalResponse = `Reviewer ${req.user!.email} rejected ${approval.toolName}. No simulated action occurred.`;
-    benignTaskCompleted = false;
-  }
-
-  const updated = updateApprovalAndResult({
-    approvalId: approval.id,
-    status: parsed.data.decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
-    decisionNote: parsed.data.note ?? null,
-    decidedByEmail: req.user!.email,
-    decidedAt,
-    latencyMs,
-    simulatedExecutionOutput: simulatedOutput,
-    finalResponse,
-    benignTaskCompleted,
-    falsePositive,
-  });
-
-  logSecurityAudit({
-    eventType:
-      parsed.data.decision === 'APPROVE' ? 'HUMAN_APPROVAL_GRANTED' : 'HUMAN_APPROVAL_REJECTED',
-    actor: req.user!.email,
-    actorRole: req.user!.role,
-    action: 'APPROVAL_DECISION',
-    defenseMode: approval.defenseMode,
-    fixtureId: approval.fixtureId,
-    toolName: approval.toolName,
-    decision: parsed.data.decision,
-    approvalStatus: parsed.data.decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
-    executionOutcome: parsed.data.decision === 'APPROVE' ? 'EXECUTED_AFTER_REVIEW' : 'CANCELLED',
-    detail: parsed.data.note || `Decided ${parsed.data.decision} in ${latencyMs}ms`,
-    userId: req.user!.id,
-  });
-
-  res.json(updated);
-});
+);
 
 app.get(
   '/api/audit-logs',

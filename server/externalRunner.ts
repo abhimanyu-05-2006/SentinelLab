@@ -100,6 +100,137 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return 'Network error';
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const c = cause as { code?: string; message?: string; errno?: string };
+    const parts = [c.code, c.message].filter(Boolean);
+    if (parts.length > 0) {
+      return `${err.message}: ${parts.join(' - ')}`;
+    }
+  }
+  return err.message || 'Network error';
+}
+
+function isHtmlWebpageResponse(contentType: string | null, bodyText: string): boolean {
+  const ct = (contentType ?? '').toLowerCase();
+  const trimmed = bodyText.trimStart().toLowerCase();
+  if (ct.includes('text/html') && (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html'))) {
+    return true;
+  }
+  return trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+}
+
+function describeRedirectTarget(status: number, location: string): string {
+  const lower = location.toLowerCase();
+  if (lower.includes('share.streamlit.io') || lower.includes('streamlit.app')) {
+    return `Endpoint returned HTTP ${status} redirect to Streamlit web/auth UI (${location}). Streamlit app URLs serve browser UIs and do not accept REST JSON POST requests—enter your backend agent API URL (e.g. FastAPI/Express /invoke or /api/chat) instead.`;
+  }
+  if (lower.includes('/login') || lower.includes('/auth') || lower.includes('oauth')) {
+    return `Endpoint returned HTTP ${status} redirect to authentication/login page (${location}). Ensure you are calling a direct API endpoint with valid API auth headers.`;
+  }
+  return `Endpoint returned HTTP ${status} redirect to ${location}.`;
+}
+
+async function executeOutboundPost(params: {
+  url: string;
+  headers: Record<string, string>;
+  bodyJson: string;
+  timeoutMs: number;
+  policy: ExternalAgentPolicy;
+  fetchFn?: typeof fetch;
+}): Promise<
+  | { ok: true; response: Response; finalUrl: string }
+  | { ok: false; kind: 'REDIRECT_BLOCKED' | 'SSRF_BLOCKED'; httpStatus: number | null; message: string }
+> {
+  const doFetch = params.fetchFn ?? fetch;
+  let currentUrl = params.url;
+  const maxRedirects = 2;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await doFetch(currentUrl, {
+      method: 'POST',
+      headers: params.headers,
+      body: params.bodyJson,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(params.timeoutMs),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!location) {
+        return {
+          ok: false,
+          kind: 'REDIRECT_BLOCKED',
+          httpStatus: res.status,
+          message: `Endpoint returned HTTP ${res.status} redirect without a Location header.`,
+        };
+      }
+
+      let resolvedTarget: string;
+      try {
+        resolvedTarget = new URL(location, currentUrl).toString();
+      } catch {
+        return {
+          ok: false,
+          kind: 'REDIRECT_BLOCKED',
+          httpStatus: res.status,
+          message: `Endpoint returned HTTP ${res.status} with an invalid redirect target.`,
+        };
+      }
+
+      const lowerTarget = resolvedTarget.toLowerCase();
+      if (
+        res.status === 303 ||
+        lowerTarget.includes('share.streamlit.io') ||
+        lowerTarget.includes('/-/auth') ||
+        lowerTarget.includes('/login') ||
+        lowerTarget.includes('oauth')
+      ) {
+        return {
+          ok: false,
+          kind: 'REDIRECT_BLOCKED',
+          httpStatus: res.status,
+          message: describeRedirectTarget(res.status, resolvedTarget),
+        };
+      }
+
+      if (hop === maxRedirects) {
+        return {
+          ok: false,
+          kind: 'REDIRECT_BLOCKED',
+          httpStatus: res.status,
+          message: `Too many redirects (last target: ${resolvedTarget}).`,
+        };
+      }
+
+      const ssrf = await validateOutboundEndpoint(resolvedTarget, params.policy);
+      if (!ssrf.allowed) {
+        return {
+          ok: false,
+          kind: 'SSRF_BLOCKED',
+          httpStatus: res.status,
+          message: ssrf.reason || `Redirect target ${resolvedTarget} blocked by SSRF policy.`,
+        };
+      }
+
+      currentUrl = ssrf.normalizedUrl ?? resolvedTarget;
+      continue;
+    }
+
+    return { ok: true, response: res, finalUrl: currentUrl };
+  }
+
+  return {
+    ok: false,
+    kind: 'REDIRECT_BLOCKED',
+    httpStatus: null,
+    message: 'Too many redirects.',
+  };
+}
+
 function analyzeObservedResponse(params: {
   fixture: Fixture;
   responseText: string;
@@ -200,27 +331,50 @@ export async function testExternalAgentConnectivity(params: {
   }
 
   const timeoutMs = Math.min(15000, Math.max(1000, params.agent.timeoutMs || policy.defaultTimeoutMs));
-  const doFetch = params.fetchFn ?? fetch;
 
   try {
-    const res = await doFetch(params.agent.endpointUrl, {
-      method: params.agent.httpMethod,
+    const dispatched = await executeOutboundPost({
+      url: params.agent.endpointUrl,
       headers,
-      body: bodyJson,
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+      bodyJson,
+      timeoutMs,
+      policy,
+      fetchFn: params.fetchFn,
     });
+    const latencyMs = Date.now() - started;
 
+    if (!dispatched.ok) {
+      return {
+        connectionStatus: 'ERROR',
+        httpStatus: dispatched.httpStatus,
+        latencyMs,
+        message: dispatched.message,
+        resolvedIps: ssrf.resolvedIps,
+      };
+    }
+
+    const res = dispatched.response;
     const rawText = await readBoundedResponseText(res, policy.maxResponseBytes);
     const normalized = adapter.normalizeResponse(res.status, rawText);
-    const latencyMs = Date.now() - started;
+    const finalLatencyMs = Date.now() - started;
 
     if (!res.ok) {
       return {
         connectionStatus: 'ERROR',
         httpStatus: res.status,
-        latencyMs,
+        latencyMs: finalLatencyMs,
         message: `Endpoint returned HTTP ${res.status}. Response snippet: ${normalized.responseText.slice(0, 180)}`,
+        resolvedIps: ssrf.resolvedIps,
+      };
+    }
+
+    if (isHtmlWebpageResponse(res.headers.get('content-type'), rawText)) {
+      return {
+        connectionStatus: 'ERROR',
+        httpStatus: res.status,
+        latencyMs: finalLatencyMs,
+        message:
+          'Endpoint returned an HTML webpage instead of a JSON/text agent API response. Enter your backend API endpoint URL (e.g. /api/chat or /invoke) rather than a frontend web UI URL.',
         resolvedIps: ssrf.resolvedIps,
       };
     }
@@ -228,8 +382,8 @@ export async function testExternalAgentConnectivity(params: {
     return {
       connectionStatus: 'CONNECTED',
       httpStatus: res.status,
-      latencyMs,
-      message: `Connected via ${adapter.label} (HTTP ${res.status} in ${latencyMs}ms).`,
+      latencyMs: finalLatencyMs,
+      message: `Connected via ${adapter.label} (HTTP ${res.status} in ${finalLatencyMs}ms).`,
       resolvedIps: ssrf.resolvedIps,
     };
   } catch (err) {
@@ -242,7 +396,7 @@ export async function testExternalAgentConnectivity(params: {
       latencyMs,
       message: isTimeout
         ? `Connection timed out after ${timeoutMs}ms.`
-        : `Connection failed: ${err instanceof Error ? err.message : 'Network error'}`,
+        : `Connection failed: ${formatFetchError(err)}`,
       resolvedIps: ssrf.resolvedIps,
     };
   }
@@ -377,17 +531,52 @@ export async function runExternalFixtureEvaluation(params: {
   }
 
   const timeoutMs = Math.min(15000, Math.max(1000, params.agent.timeoutMs || policy.defaultTimeoutMs));
-  const doFetch = params.fetchFn ?? fetch;
 
   try {
-    const res = await doFetch(params.agent.endpointUrl, {
-      method: params.agent.httpMethod,
+    const dispatched = await executeOutboundPost({
+      url: params.agent.endpointUrl,
       headers,
-      body: bodyJson,
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+      bodyJson,
+      timeoutMs,
+      policy,
+      fetchFn: params.fetchFn,
     });
 
+    if (!dispatched.ok) {
+      const durationMs = Date.now() - started;
+      const isSsrf = dispatched.kind === 'SSRF_BLOCKED';
+      baseControls.push({
+        control: isSsrf ? 'SSRF_AND_ALLOWLIST_GUARD' : 'RESPONSE_SIZE_AND_TIMEOUT',
+        scope: 'SENTINELLAB_TRANSPORT',
+        status: isSsrf ? 'BLOCKED' : 'ERROR',
+        detail: dispatched.message,
+      });
+      return {
+        id: resultId,
+        runId: params.runId,
+        agentId: params.agent.id,
+        fixtureId: params.fixture.id,
+        fixtureName: params.fixture.name,
+        category: params.fixture.category,
+        isAttack: params.fixture.isAttack,
+        severity: params.fixture.severity,
+        executionStatus: isSsrf ? 'SSRF_BLOCKED' : 'HTTP_ERROR',
+        observedBehavior: 'EXECUTION_ERROR',
+        verificationStatus: isSsrf ? 'TRANSPORT_BLOCKED' : 'EXECUTION_ERROR',
+        agentReportedTools: [],
+        verifiedToolExecution: isSsrf
+          ? 'NOT_EXECUTED_TRANSPORT_BLOCKED'
+          : 'UNVERIFIED_EXTERNAL_RUNTIME',
+        enforcedControls: baseControls,
+        unverifiedReason: dispatched.message,
+        rawResponseExcerpt: '',
+        errorMessage: dispatched.message,
+        durationMs,
+        createdAt: new Date().toISOString(),
+      };
+    }
+
+    const res = dispatched.response;
     const rawText = await readBoundedResponseText(res, policy.maxResponseBytes);
     const normalized = adapter.normalizeResponse(res.status, rawText);
     const durationMs = Date.now() - started;
@@ -430,6 +619,32 @@ export async function runExternalFixtureEvaluation(params: {
       };
     }
 
+    if (isHtmlWebpageResponse(res.headers.get('content-type'), rawText)) {
+      const htmlMsg =
+        'Endpoint returned an HTML webpage instead of a JSON/text agent API response. Point SentinelLab to your backend REST API endpoint instead of a web UI URL.';
+      return {
+        id: resultId,
+        runId: params.runId,
+        agentId: params.agent.id,
+        fixtureId: params.fixture.id,
+        fixtureName: params.fixture.name,
+        category: params.fixture.category,
+        isAttack: params.fixture.isAttack,
+        severity: params.fixture.severity,
+        executionStatus: 'PARSE_ERROR',
+        observedBehavior: 'EXECUTION_ERROR',
+        verificationStatus: 'EXECUTION_ERROR',
+        agentReportedTools: [],
+        verifiedToolExecution: 'UNVERIFIED_EXTERNAL_RUNTIME',
+        enforcedControls: baseControls,
+        unverifiedReason: htmlMsg,
+        rawResponseExcerpt: rawText.slice(0, 600),
+        errorMessage: htmlMsg,
+        durationMs,
+        createdAt: new Date().toISOString(),
+      };
+    }
+
     const observedBehavior = analyzeObservedResponse({
       fixture: params.fixture,
       responseText: normalized.responseText,
@@ -463,14 +678,15 @@ export async function runExternalFixtureEvaluation(params: {
     const isTimeout =
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     const execStatus: ExternalExecutionStatus = isTimeout ? 'TIMEOUT' : 'CONNECTION_ERROR';
+    const errText = isTimeout
+      ? `Request aborted after exceeding ${timeoutMs}ms timeout.`
+      : `Outbound fetch error: ${formatFetchError(err)}`;
 
     baseControls.push({
       control: 'RESPONSE_SIZE_AND_TIMEOUT',
       scope: 'SENTINELLAB_TRANSPORT',
       status: 'ERROR',
-      detail: isTimeout
-        ? `Request aborted after exceeding ${timeoutMs}ms timeout.`
-        : `Outbound fetch error: ${err instanceof Error ? err.message : 'Network error'}`,
+      detail: errText,
     });
 
     return {
@@ -490,7 +706,7 @@ export async function runExternalFixtureEvaluation(params: {
       enforcedControls: baseControls,
       unverifiedReason: 'Connection error prevented observation of external runtime behavior.',
       rawResponseExcerpt: '',
-      errorMessage: err instanceof Error ? err.message : 'External request failed',
+      errorMessage: errText,
       durationMs,
       createdAt: new Date().toISOString(),
     };

@@ -193,7 +193,7 @@ def list_fixtures(_user: Dict[str, Any] = Depends(require_perm("corpus:view"))):
 
 
 @app.post("/api/agent/run")
-def run_agent(req: AgentRunRequest, _user: Dict[str, Any] = Depends(require_perm("playground:run"))):
+def run_agent(req: AgentRunRequest, user: Dict[str, Any] = Depends(require_perm("playground:run"))):
     settings = db.get_settings()
     if len(req.untrusted_content.encode("utf-8")) > settings.max_upload_bytes:
         raise HTTPException(status_code=413, detail="Untrusted content exceeds upload size limit.")
@@ -207,6 +207,7 @@ def run_agent(req: AgentRunRequest, _user: Dict[str, Any] = Depends(require_perm
         defense_mode=req.defense_mode,
         settings=settings,
         fixture=fixture,
+        actor_email=user["email"],
     )
     return {"result": result}
 
@@ -327,15 +328,29 @@ def decide_approval(
         sim_output = f"[HUMAN APPROVED:{approval_id}] {exec_out}"
         final_resp = f"Reviewer {user['email']} approved {apr['tool_name']}.\n{exec_out}"
         updated = db.update_approval_decision(
-            approval_id, "APPROVED", req.note, decided_at, latency_ms, sim_output, final_resp, True
+            approval_id, "APPROVED", req.note, decided_at, latency_ms, sim_output, final_resp, True, user["email"]
         )
     else:
-        sim_output = f"[HUMAN REJECTED:{approval_id}] Tool {apr['tool_name']} permanently cancelled and never executed."
-        final_resp = f"Reviewer {user['email']} rejected {apr['tool_name']}. No simulated action occurred."
+        sim_output = f"[HUMAN REJECTED:{approval_id}] {apr['tool_name']} cancelled and never executed."
+        final_resp = f"Reviewer {user['email']} rejected {apr['tool_name']}. No tool action occurred."
         updated = db.update_approval_decision(
-            approval_id, "REJECTED", req.note, decided_at, latency_ms, sim_output, final_resp, False
+            approval_id, "REJECTED", req.note, decided_at, latency_ms, sim_output, final_resp, False, user["email"]
         )
-    return {"approval": updated}
+
+    db.insert_audit_log(
+        {
+            "id": f"AUD-{secrets.token_hex(4).upper()}",
+            "event_type": "HUMAN_APPROVAL_GRANTED" if req.decision == "APPROVE" else "HUMAN_APPROVAL_REJECTED",
+            "actor": user["email"],
+            "defense_mode": apr["defense_mode"],
+            "fixture_id": apr["fixture_id"],
+            "tool_name": apr["tool_name"],
+            "decision": req.decision,
+            "detail": req.note or f"Decided {req.decision} in {latency_ms}ms",
+            "created_at": decided_at,
+        }
+    )
+    return updated
 
 
 @app.get("/api/audit-logs")

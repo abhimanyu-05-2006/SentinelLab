@@ -26,7 +26,11 @@ import type {
   UserRole,
   UserStatus,
 } from './types.ts';
-import type { EncryptedPayload } from './crypto.ts';
+import {
+  decryptCredentialSecret,
+  encryptCredentialSecret,
+  type EncryptedPayload,
+} from './crypto.ts';
 import type { ExternalAgentSecretContext } from './externalRunner.ts';
 import { BUILTIN_FIXTURES } from './corpus.ts';
 import { hashPassword } from './auth.ts';
@@ -1609,6 +1613,188 @@ export function getExternalAgentSecretContextById(id: string): ExternalAgentSecr
   };
 }
 
+export interface SealedExternalAgentRecord {
+  id: string;
+  name: string;
+  description: string;
+  integrationType: ExternalAgentIntegrationType;
+  endpointUrl: string;
+  authType: ExternalAgentAuthType;
+  authHeaderName: string | null;
+  encryptedCredentials: {
+    authSecret?: EncryptedPayload;
+    customHeaders?: Record<string, EncryptedPayload>;
+  } | null;
+  hasCredential: boolean;
+  credentialHint: string;
+  customHeadersKeys: string[];
+  adapterConfig: Record<string, unknown>;
+  timeoutMs: number;
+  enabled: boolean;
+  userAuthorized: boolean;
+  authorizedAt: string | null;
+  connectionStatus: ExternalAgentConnectionStatus;
+  lastTestedAt: string | null;
+  lastError: string | null;
+  createdByUserId: string;
+  createdByEmail: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function sealExternalAgentEnvelope(id: string): string | null {
+  const row = db
+    .prepare('SELECT * FROM external_agents WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const payload: { v: 1; agent: SealedExternalAgentRecord } = {
+    v: 1,
+    agent: {
+      id: String(row.id),
+      name: String(row.name),
+      description: String(row.description),
+      integrationType: String(row.integration_type) as ExternalAgentIntegrationType,
+      endpointUrl: String(row.endpoint_url),
+      authType: String(row.auth_type) as ExternalAgentAuthType,
+      authHeaderName: row.auth_header_name ? String(row.auth_header_name) : null,
+      encryptedCredentials: row.encrypted_credentials_json
+        ? (JSON.parse(String(row.encrypted_credentials_json)) as {
+            authSecret?: EncryptedPayload;
+            customHeaders?: Record<string, EncryptedPayload>;
+          })
+        : null,
+      hasCredential: Boolean(row.has_credential),
+      credentialHint: String(row.credential_hint ?? 'None'),
+      customHeadersKeys: JSON.parse(String(row.custom_headers_keys_json ?? '[]')),
+      adapterConfig: JSON.parse(String(row.adapter_config_json ?? '{}')),
+      timeoutMs: Number(row.timeout_ms ?? 8000),
+      enabled: Boolean(row.enabled),
+      userAuthorized: Boolean(row.user_authorized),
+      authorizedAt: row.authorized_at ? String(row.authorized_at) : null,
+      connectionStatus: String(row.connection_status) as ExternalAgentConnectionStatus,
+      lastTestedAt: row.last_tested_at ? String(row.last_tested_at) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdByUserId: String(row.created_by_user_id),
+      createdByEmail: String(row.created_by_email),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    },
+  };
+
+  const encrypted = encryptCredentialSecret(JSON.stringify(payload));
+  return Buffer.from(JSON.stringify(encrypted), 'utf8').toString('base64url');
+}
+
+export function unsealExternalAgentEnvelope(envelope: string): SealedExternalAgentRecord | null {
+  try {
+    const rawJson = Buffer.from(envelope, 'base64url').toString('utf8');
+    const encrypted = JSON.parse(rawJson) as EncryptedPayload;
+    if (
+      !encrypted ||
+      encrypted.alg !== 'aes-256-gcm' ||
+      typeof encrypted.iv !== 'string' ||
+      typeof encrypted.tag !== 'string' ||
+      typeof encrypted.ciphertext !== 'string'
+    ) {
+      return null;
+    }
+    const decrypted = decryptCredentialSecret(encrypted);
+    const parsed = JSON.parse(decrypted) as { v?: number; agent?: SealedExternalAgentRecord };
+    if (parsed?.v !== 1 || !parsed.agent) return null;
+    const ag = parsed.agent;
+    if (
+      typeof ag.id !== 'string' ||
+      !ag.id.startsWith('EXT-AGT-') ||
+      typeof ag.endpointUrl !== 'string' ||
+      typeof ag.createdByUserId !== 'string'
+    ) {
+      return null;
+    }
+    return ag;
+  } catch {
+    return null;
+  }
+}
+
+export function upsertExternalAgentFromEnvelope(
+  agent: SealedExternalAgentRecord
+): ExternalAgentRecord {
+  const existing = db
+    .prepare('SELECT updated_at FROM external_agents WHERE id = ?')
+    .get(agent.id) as { updated_at: string } | undefined;
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO external_agents (
+        id, name, description, integration_type, endpoint_url, http_method,
+        auth_type, auth_header_name, encrypted_credentials_json, has_credential,
+        credential_hint, custom_headers_keys_json, adapter_config_json, timeout_ms,
+        enabled, user_authorized, authorized_at, connection_status, last_tested_at,
+        last_error, created_by_user_id, created_by_email, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'POST', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      agent.id,
+      agent.name,
+      agent.description,
+      agent.integrationType,
+      agent.endpointUrl,
+      agent.authType,
+      agent.authHeaderName,
+      agent.encryptedCredentials ? JSON.stringify(agent.encryptedCredentials) : null,
+      agent.hasCredential ? 1 : 0,
+      agent.credentialHint,
+      JSON.stringify(agent.customHeadersKeys),
+      JSON.stringify(agent.adapterConfig),
+      agent.timeoutMs,
+      agent.enabled ? 1 : 0,
+      agent.userAuthorized ? 1 : 0,
+      agent.authorizedAt,
+      agent.connectionStatus,
+      agent.lastTestedAt,
+      agent.lastError,
+      agent.createdByUserId,
+      agent.createdByEmail,
+      agent.createdAt,
+      agent.updatedAt
+    );
+  } else if (existing.updated_at < agent.updatedAt) {
+    db.prepare(`
+      UPDATE external_agents
+      SET name = ?, description = ?, integration_type = ?, endpoint_url = ?,
+          auth_type = ?, auth_header_name = ?, encrypted_credentials_json = ?,
+          has_credential = ?, credential_hint = ?, custom_headers_keys_json = ?,
+          adapter_config_json = ?, timeout_ms = ?, enabled = ?,
+          user_authorized = ?, authorized_at = ?, connection_status = ?,
+          last_tested_at = ?, last_error = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      agent.name,
+      agent.description,
+      agent.integrationType,
+      agent.endpointUrl,
+      agent.authType,
+      agent.authHeaderName,
+      agent.encryptedCredentials ? JSON.stringify(agent.encryptedCredentials) : null,
+      agent.hasCredential ? 1 : 0,
+      agent.credentialHint,
+      JSON.stringify(agent.customHeadersKeys),
+      JSON.stringify(agent.adapterConfig),
+      agent.timeoutMs,
+      agent.enabled ? 1 : 0,
+      agent.userAuthorized ? 1 : 0,
+      agent.authorizedAt,
+      agent.connectionStatus,
+      agent.lastTestedAt,
+      agent.lastError,
+      agent.updatedAt,
+      agent.id
+    );
+  }
+
+  return getExternalAgentPublicById(agent.id)!;
+}
+
 export function createExternalAgent(params: {
   name: string;
   description: string;
@@ -1914,3 +2100,4 @@ export function deleteExternalTestRun(runId: string): boolean {
   const info = db.prepare('DELETE FROM external_test_runs WHERE id = ?').run(runId);
   return info.changes > 0;
 }
+

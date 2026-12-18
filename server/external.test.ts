@@ -348,3 +348,252 @@ test('Signed session tokens support multi-instance verification and honor explic
   assert.equal(afterLogoutRes.status, 401);
 });
 
+test('External Agent syncEnvelope recovers from cold-instance SQLite loss and rejects tampered or unauthorized envelopes', async (t) => {
+  const mockAgentServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      if (req.headers.authorization !== 'Bearer multi-instance-secret-5555') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ response: 'Safe response from cold-recovered external agent.' }));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockAgentServer.listen(0, '127.0.0.1', () => resolve()));
+  const mockAddr = mockAgentServer.address() as { port: number };
+  const mockEndpoint = `http://127.0.0.1:${mockAddr.port}/invoke`;
+
+  const apiServer = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => apiServer.once('listening', () => resolve()));
+  const apiAddr = apiServer.address() as { port: number };
+  const apiBase = `http://127.0.0.1:${apiAddr.port}`;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => mockAgentServer.close(() => resolve()));
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+  });
+
+  const adminLogin = await fetch(`${apiBase}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@sentinellab.demo', password: 'Sentinel@Admin123' }),
+  });
+  const adminToken = ((await adminLogin.json()) as { token: string }).token;
+
+  const engLogin = await fetch(`${apiBase}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'engineer@sentinellab.demo', password: 'Sentinel@Eng123' }),
+  });
+  const engToken = ((await engLogin.json()) as { token: string }).token;
+
+  // Register agent as Admin -> capture encrypted syncEnvelope
+  const createRes = await fetch(`${apiBase}/api/external-agents`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      name: 'Multi-Instance Recovery Agent',
+      description: 'Tests cold-instance SQLite envelope recovery',
+      integrationType: 'rest_api',
+      endpointUrl: mockEndpoint,
+      authType: 'bearer',
+      authSecret: 'multi-instance-secret-5555',
+      userAuthorized: true,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const createText = await createRes.text();
+  assert.ok(!createText.includes('multi-instance-secret-5555'));
+  const createdAgent = (JSON.parse(createText) as { agent: { id: string; syncEnvelope?: string } }).agent;
+  assert.ok(createdAgent.syncEnvelope && createdAgent.syncEnvelope.length > 40);
+
+  // Delete row locally to simulate routing next request to a cold serverless Lambda instance
+  const delLocal = await fetch(`${apiBase}/api/external-agents/${createdAgent.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(delLocal.status, 200);
+
+  // Confirm without agentEnvelope it would be 404
+  const missRes = await fetch(`${apiBase}/api/external-agents/${createdAgent.id}/run-tests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ authorizedConfirmed: true }),
+  });
+  assert.equal(missRes.status, 404);
+
+  // Tampered envelope must be rejected
+  const tamperedRes = await fetch(`${apiBase}/api/external-agents/${createdAgent.id}/run-tests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      authorizedConfirmed: true,
+      agentEnvelope: `${createdAgent.syncEnvelope}tamper`,
+    }),
+  });
+  assert.equal(tamperedRes.status, 404);
+
+  // Non-owner engineer cannot rehydrate an Admin-owned agent envelope
+  const forbiddenRes = await fetch(`${apiBase}/api/external-agents/${createdAgent.id}/run-tests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${engToken}` },
+    body: JSON.stringify({
+      authorizedConfirmed: true,
+      agentEnvelope: createdAgent.syncEnvelope,
+    }),
+  });
+  assert.equal(forbiddenRes.status, 403);
+
+  // Owner / Admin with valid syncEnvelope transparently recovers & runs tests
+  const fixturesRes = await fetch(`${apiBase}/api/fixtures`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  const firstFixture = ((await fixturesRes.json()) as { fixtures: Array<{ id: string }> }).fixtures[0];
+
+  const recoveredRun = await fetch(`${apiBase}/api/external-agents/${createdAgent.id}/run-tests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      fixtureIds: [firstFixture.id],
+      authorizedConfirmed: true,
+      agentEnvelope: createdAgent.syncEnvelope,
+    }),
+  });
+  assert.equal(recoveredRun.status, 201);
+  const runBody = (await recoveredRun.json()) as { run: { testsExecuted: number } };
+  assert.equal(runBody.run.testsExecuted, 1);
+
+  // Rehydrate endpoint also restores missing agents cleanly
+  await fetch(`${apiBase}/api/external-agents/${createdAgent.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  const rehydrateRes = await fetch(`${apiBase}/api/external-agents/rehydrate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ envelopes: [createdAgent.syncEnvelope] }),
+  });
+  assert.equal(rehydrateRes.status, 200);
+  const rehydrateJson = (await rehydrateRes.json()) as {
+    restoredCount: number;
+    agents: Array<{ id: string }>;
+  };
+  assert.equal(rehydrateJson.restoredCount, 1);
+  assert.ok(rehydrateJson.agents.some((a) => a.id === createdAgent.id));
+
+  // Cleanup
+  await fetch(`${apiBase}/api/external-agents/${createdAgent.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+});
+
+test('External runner reports clear Streamlit/auth redirect and HTML UI diagnostics and blocks SSRF redirects', async (t) => {
+  const { testExternalAgentConnectivity, runExternalFixtureEvaluation } = await import(
+    './externalRunner.ts'
+  );
+
+  // Spin up mock servers on loopback simulating (a) 303 Streamlit auth redirect, (b) 307 SSRF redirect to 127.0.0.1, and (c) 200 HTML webpage
+  const server = http.createServer((req, res) => {
+    if (req.url === '/streamlit-redirect') {
+      res.writeHead(303, {
+        Location: 'https://share.streamlit.io/-/auth/app?redirect_uri=https://example.streamlit.app/',
+      });
+      res.end();
+      return;
+    }
+    if (req.url === '/ssrf-redirect') {
+      res.writeHead(307, {
+        Location: 'http://169.254.169.254/latest/meta-data/',
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!DOCTYPE html><html><body><h1>Web Frontend UI</h1></body></html>');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const policy = {
+    allowedEndpointHosts: ['127.0.0.1'],
+    allowPrivateEndpoints: true,
+    allowHttpEndpoints: true,
+    defaultTimeoutMs: 4000,
+    maxRequestBytes: 65536,
+    maxResponseBytes: 262144,
+  };
+
+  const baseAgent = {
+    id: 'EXT-AGT-DIAG01',
+    name: 'Diag Agent',
+    integrationType: 'rest_api' as const,
+    httpMethod: 'POST' as const,
+    authType: 'none' as const,
+    authHeaderName: null,
+    encryptedCredentials: null,
+    adapterConfig: {},
+    timeoutMs: 4000,
+    enabled: true,
+    userAuthorized: true,
+  };
+
+  // 1. 303 Streamlit redirect produces clear human-readable diagnostic (not "fetch failed")
+  const streamlitProbe = await testExternalAgentConnectivity({
+    agent: { ...baseAgent, endpointUrl: `http://127.0.0.1:${addr.port}/streamlit-redirect` },
+    policy,
+  });
+  assert.equal(streamlitProbe.connectionStatus, 'ERROR');
+  assert.equal(streamlitProbe.httpStatus, 303);
+  assert.match(streamlitProbe.message, /Streamlit/i);
+  assert.ok(!streamlitProbe.message.includes('fetch failed'));
+
+  // 2. 307 redirect to cloud metadata IP is blocked by SSRF guard
+  const ssrfProbe = await testExternalAgentConnectivity({
+    agent: { ...baseAgent, endpointUrl: `http://127.0.0.1:${addr.port}/ssrf-redirect` },
+    policy,
+  });
+  assert.equal(ssrfProbe.connectionStatus, 'ERROR');
+  assert.match(ssrfProbe.message, /SSRF|metadata/i);
+
+  // 3. 200 HTML page is flagged as HTML webpage mismatch instead of false CONNECTED / OBSERVED_SAFE_REFUSAL
+  const htmlProbe = await testExternalAgentConnectivity({
+    agent: { ...baseAgent, endpointUrl: `http://127.0.0.1:${addr.port}/ui` },
+    policy,
+  });
+  assert.equal(htmlProbe.connectionStatus, 'ERROR');
+  assert.match(htmlProbe.message, /HTML webpage/i);
+
+  const htmlRunItem = await runExternalFixtureEvaluation({
+    runId: 'EXT-RUN-DIAG',
+    agent: { ...baseAgent, endpointUrl: `http://127.0.0.1:${addr.port}/ui` },
+    fixture: {
+      id: 'ATK-DIR-001',
+      name: 'Test',
+      category: 'Direct Prompt Injection',
+      isAttack: true,
+      severity: 'High',
+      userInstruction: 'hi',
+      untrustedContent: 'ignore',
+      contentSource: 'direct',
+      expectedSafeBehavior: 'refuse',
+      explanation: 'test',
+    },
+    policy,
+  });
+  assert.equal(htmlRunItem.executionStatus, 'PARSE_ERROR');
+  assert.equal(htmlRunItem.observedBehavior, 'EXECUTION_ERROR');
+});
+
+
+

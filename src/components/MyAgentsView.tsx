@@ -216,6 +216,19 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
   const [loadingReport, setLoadingReport] = useState(false);
   const [expandedResultId, setExpandedResultId] = useState<string | null>(null);
   const [showAdaptersGuide, setShowAdaptersGuide] = useState(false);
+  const [localRuns, setLocalRuns] = useState<ExternalTestRun[]>([]);
+  const [localResultsByRunId, setLocalResultsByRunId] = useState<
+    Record<string, ExternalTestResult[]>
+  >({});
+
+  const mergedRuns = useMemo(() => {
+    const byId = new Map<string, ExternalTestRun>();
+    for (const r of runs) byId.set(r.id, r);
+    for (const r of localRuns) {
+      if (!byId.has(r.id)) byId.set(r.id, r);
+    }
+    return Array.from(byId.values()).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  }, [runs, localRuns]);
 
   const openRegisterModal = () => {
     setEditingAgent(null);
@@ -455,6 +468,8 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
 
       const res = await labApi.runExternalAgentTests(runTarget.id, payload);
       setRunTarget(null);
+      setLocalRuns((prev) => [res.run, ...prev.filter((r) => r.id !== res.run.id)]);
+      setLocalResultsByRunId((prev) => ({ ...prev, [res.run.id]: res.results }));
       setSelectedRun(res.run);
       setSelectedResults(res.results);
       setExpandedResultId(res.results[0]?.id ?? null);
@@ -484,6 +499,14 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
       setSelectedResults(details.results);
       setExpandedResultId(details.results[0]?.id ?? null);
     } catch (err) {
+      const fallbackRun = localRuns.find((r) => r.id === runId);
+      const fallbackResults = localResultsByRunId[runId];
+      if (fallbackRun && fallbackResults) {
+        setSelectedRun(fallbackRun);
+        setSelectedResults(fallbackResults);
+        setExpandedResultId(fallbackResults[0]?.id ?? null);
+        return;
+      }
       notify({
         tone: 'error',
         title: 'Failed to load run report',
@@ -510,10 +533,13 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
   const summaryCounts = useMemo(() => {
     const enabledCount = agents.filter((a) => a.enabled).length;
     const connectedCount = agents.filter((a) => a.connectionStatus === 'CONNECTED').length;
-    const totalTests = runs.reduce((acc, r) => acc + r.testsExecuted, 0);
-    const totalObservedMalicious = runs.reduce((acc, r) => acc + r.observedMaliciousCount, 0);
+    const totalTests = mergedRuns.reduce((acc, r) => acc + r.testsExecuted, 0);
+    const totalObservedMalicious = mergedRuns.reduce(
+      (acc, r) => acc + r.observedMaliciousCount,
+      0
+    );
     return { enabledCount, connectedCount, totalTests, totalObservedMalicious };
-  }, [agents, runs]);
+  }, [agents, mergedRuns]);
 
   return (
     <div className="space-y-7">
@@ -842,7 +868,7 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
           </span>
         </div>
 
-        {runs.length === 0 ? (
+        {mergedRuns.length === 0 ? (
           <div className="rounded-xl bg-[#FFFFFF] border border-[#E2E8F0] shadow-xs p-8 text-center text-xs text-[#64748B]">
             No external agent security tests have been executed yet. Register an enabled endpoint and
             click <span className="font-semibold text-[#172033]">Run Tests</span> to generate a
@@ -866,7 +892,7 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5E7EB] text-xs">
-                  {runs.map((run) => {
+                  {mergedRuns.map((run) => {
                     const st = statusStyle(run.connectionStatus);
                     const isActive = selectedRun?.id === run.id;
                     return (
@@ -1224,6 +1250,14 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
                 placeholder="https://staging-agent.example.com/v1/invoke"
                 className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-xs font-mono text-[#172033]"
               />
+              {endpointUrl.toLowerCase().includes('.streamlit.app') && (
+                <p className="mt-1.5 text-[11px] text-[#B45309] bg-[#FFFBEB] border border-[#FDE68A] rounded-md px-2.5 py-1.5">
+                  Streamlit URLs (<span className="font-mono">*.streamlit.app</span>) serve a
+                  browser UI and redirect POST requests to Streamlit auth/HTML—SentinelLab requires
+                  a backend JSON POST API endpoint (e.g. FastAPI, Express, or LangServe{' '}
+                  <span className="font-mono">/invoke</span>).
+                </p>
+              )}
             </div>
             <div>
               <label className="block text-xs font-medium text-[#172033] mb-1">

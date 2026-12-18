@@ -66,9 +66,25 @@ uvicorn backend.main:app --reload --port 8000
 
 ---
 
-## Production Build & Deployment
+## Production Build & Deployment (Vercel & Self-Hosted)
 
 ```bash
 npm run build
 NODE_ENV=production npm start
 ```
+
+### Vercel Environment Variables
+When deploying SentinelLab on Vercel, configure:
+- `SENTINELLAB_SESSION_SECRET`: 16+ character random string (required so sessions remain valid across serverless invocations).
+- `SENTINELLAB_CREDENTIAL_KEY`: 32+ character random secret for encrypted external agent credentials.
+- `GEMINI_API_KEY`: Optional Gemini API key (falls back to deterministic sandbox reasoning if omitted).
+
+### Tests
+```bash
+# Hosted Express + External Agent unit & API tests
+npx tsx --test server/external.test.ts
+
+# Python FastAPI test suite (requires pip install -r backend/requirements.txt)
+pytest -v backend/tests/test_lab.py
+```
+

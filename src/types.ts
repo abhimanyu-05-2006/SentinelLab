@@ -374,6 +374,7 @@ export interface ExternalAgentRecord {
   createdByEmail: string;
   createdAt: string;
   updatedAt: string;
+  syncEnvelope?: string;
 }
 
 export interface ExternalReportedToolCall {

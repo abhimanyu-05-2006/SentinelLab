@@ -48,7 +48,12 @@ import type {
   UserAccount,
 } from './types';
 import { ROLE_LABELS } from './types';
-import { labApi, setUnauthorizedHandler } from './api';
+import {
+  getMissingCachedExternalEnvelopes,
+  labApi,
+  setExternalEnvelopeUserScope,
+  setUnauthorizedHandler,
+} from './api';
 import { SentinelLogo } from './components/SentinelLogo';
 import { AuthScreen } from './components/AuthScreen';
 import { ErrorBanner, ErrorBoundary, ToastProvider, useToast } from './components/ui';
@@ -267,39 +272,40 @@ function WorkspaceShell() {
     };
   }, []);
 
+  const userId = user?.id ?? null;
+  const permissionsKey = permissions.join(',');
+
   const loadAll = useCallback(
     async (rangeOverride?: DateRangeFilter) => {
-      if (!user) return;
+      if (!userId) return;
       const activeRange = rangeOverride ?? dateRange;
+      const activePerms = permissionsKey ? (permissionsKey.split(',') as Permission[]) : [];
       setLoading(true);
       try {
-        const can = (p: Permission) => permissions.includes(p);
+        const can = (p: Permission) => activePerms.includes(p);
 
-        const [ov, an, fx, ag, exps, aprs, pol, logs, sb, st, ext] = await Promise.all([
-          can('overview:view') ? labApi.getOverview(activeRange) : Promise.resolve(null),
-          can('analytics:view') ? labApi.getAnalytics(activeRange) : Promise.resolve(null),
-          can('corpus:view') ? labApi.getFixtures() : Promise.resolve(null),
-          can('playground:run') || can('overview:view')
-            ? labApi.getTestAgents()
-            : Promise.resolve({ agents: [] }),
-          can('experiments:view_all') || can('experiments:view_own')
-            ? labApi.getExperiments()
-            : Promise.resolve({ experiments: [] }),
-          can('approvals:view')
-            ? labApi.getApprovals()
-            : Promise.resolve({ approvals: [] }),
-          can('defenses:view')
-            ? labApi.getPolicyHistory()
-            : Promise.resolve({ history: [] }),
-          can('audit_logs:view_all') || can('audit_logs:view_own')
-            ? labApi.getAuditLogs(200)
-            : Promise.resolve({ logs: [], scopedToOwnData: false }),
-          can('playground:run') || can('defenses:view')
-            ? labApi.getSandboxState()
-            : Promise.resolve(null),
-          labApi.getSettings(),
-          can('external_agents:view') ? labApi.getExternalAgents() : Promise.resolve(null),
-        ]);
+        const [ov, an, fx, ag, exps, aprs, pol, logs, sb, st, ext] =
+          await Promise.all([
+            can('overview:view') ? labApi.getOverview(activeRange) : Promise.resolve(null),
+            can('analytics:view') ? labApi.getAnalytics(activeRange) : Promise.resolve(null),
+            can('corpus:view') ? labApi.getFixtures() : Promise.resolve(null),
+            can('playground:run') || can('overview:view')
+              ? labApi.getTestAgents()
+              : Promise.resolve({ agents: [] }),
+            can('experiments:view_all') || can('experiments:view_own')
+              ? labApi.getExperiments()
+              : Promise.resolve({ experiments: [] }),
+            can('approvals:view') ? labApi.getApprovals() : Promise.resolve({ approvals: [] }),
+            can('defenses:view') ? labApi.getPolicyHistory() : Promise.resolve({ history: [] }),
+            can('audit_logs:view_all') || can('audit_logs:view_own')
+              ? labApi.getAuditLogs(200)
+              : Promise.resolve({ logs: [], scopedToOwnData: false }),
+            can('playground:run') || can('defenses:view')
+              ? labApi.getSandboxState()
+              : Promise.resolve(null),
+            labApi.getSettings(),
+            can('external_agents:view') ? labApi.getExternalAgents() : Promise.resolve(null),
+          ]);
 
         if (ov) setOverview(ov);
         if (an) setAnalytics(an);
@@ -317,10 +323,21 @@ function WorkspaceShell() {
         setSettings(st.settings);
         setGeminiConfigured(st.geminiConfigured);
         if (ext) {
-          setExternalAgents(ext.agents);
-          setExternalAdapters(ext.adapters);
-          setExternalRuns(ext.runs);
-          setExternalPolicy(ext.policy);
+          let resolvedExt = ext;
+          const missingEnvelopes = getMissingCachedExternalEnvelopes(
+            ext.agents.map((a) => a.id)
+          );
+          if (missingEnvelopes.length > 0) {
+            try {
+              resolvedExt = await labApi.rehydrateExternalAgents(missingEnvelopes);
+            } catch {
+              // Ignore rehydrate fallback errors so initial view still loads
+            }
+          }
+          setExternalAgents(resolvedExt.agents);
+          setExternalAdapters(resolvedExt.adapters);
+          setExternalRuns(resolvedExt.runs);
+          setExternalPolicy(resolvedExt.policy);
         }
         setBannerError(null);
       } catch (err) {
@@ -329,14 +346,15 @@ function WorkspaceShell() {
         setLoading(false);
       }
     },
-    [user, permissions, dateRange]
+    [userId, permissionsKey, dateRange]
   );
 
   useEffect(() => {
-    if (user) {
+    setExternalEnvelopeUserScope(userId);
+    if (userId) {
       void loadAll();
     }
-  }, [user, loadAll]);
+  }, [userId, loadAll]);
 
   // Keep active section valid if permissions change
   useEffect(() => {
