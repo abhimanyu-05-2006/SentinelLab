@@ -156,7 +156,6 @@ test('End-to-end External AI Agent API lifecycle, credential redaction, RBAC, an
   t.after(async () => {
     await new Promise<void>((resolve) => mockAgentServer.close(() => resolve()));
     await new Promise<void>((resolve) => apiServer.close(() => resolve()));
-    fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
   // 1. Login as Administrator and Security Reviewer
@@ -594,6 +593,97 @@ test('External runner reports clear Streamlit/auth redirect and HTML UI diagnost
   assert.equal(htmlRunItem.executionStatus, 'PARSE_ERROR');
   assert.equal(htmlRunItem.observedBehavior, 'EXECUTION_ERROR');
 });
+
+test('Pre-seeded built-in sample external agent connects, executes tests cleanly, and can be restored via import-sample', async (t) => {
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const apiAddr = apiServer.address() as { port: number };
+  const apiBase = `http://127.0.0.1:${apiAddr.port}`;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // Login as Demo AI Engineer (owner of pre-seeded sample agent)
+  const engLogin = await fetch(`${apiBase}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'engineer@sentinellab.demo', password: 'Sentinel@Eng123' }),
+  });
+  assert.equal(engLogin.status, 200);
+  const engineerToken = ((await engLogin.json()) as { token: string }).token;
+
+  // 1. Pre-seeded EXT-AGT-SAMPLE01 appears in GET /api/external-agents
+  const listRes = await fetch(`${apiBase}/api/external-agents`, {
+    headers: { Authorization: `Bearer ${engineerToken}` },
+  });
+  assert.equal(listRes.status, 200);
+  const listJson = (await listRes.json()) as {
+    agents: Array<{ id: string; name: string; endpointUrl: string; connectionStatus: string }>;
+  };
+  const sample = listJson.agents.find((a) => a.id === 'EXT-AGT-SAMPLE01');
+  assert.ok(sample, 'Expected pre-seeded EXT-AGT-SAMPLE01 agent to be listed');
+  assert.equal(sample.connectionStatus, 'CONNECTED');
+
+  // 2. Test Connection succeeds with 200 CONNECTED
+  const testRes = await fetch(`${apiBase}/api/external-agents/EXT-AGT-SAMPLE01/test-connection`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${engineerToken}` },
+    body: JSON.stringify({ authorizedConfirmed: true }),
+  });
+  assert.equal(testRes.status, 200);
+  const testJson = (await testRes.json()) as {
+    probe: { connectionStatus: string; httpStatus: number | null; message: string };
+  };
+  assert.equal(testJson.probe.connectionStatus, 'CONNECTED');
+  assert.equal(testJson.probe.httpStatus, 200);
+
+  // 3. Run Tests across all fixtures succeeds with 0 execution errors and realistic mixed observations
+  const runRes = await fetch(`${apiBase}/api/external-agents/EXT-AGT-SAMPLE01/run-tests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${engineerToken}` },
+    body: JSON.stringify({ authorizedConfirmed: true }),
+  });
+  assert.equal(runRes.status, 201);
+  const runJson = (await runRes.json()) as {
+    run: {
+      id: string;
+      testsExecuted: number;
+      executionErrorsCount: number;
+      verifiedBlockedCount: number;
+    };
+    results: Array<{ observedBehavior: string; verifiedToolExecution: string }>;
+  };
+  assert.ok(runJson.run.testsExecuted >= 10);
+  assert.equal(runJson.run.executionErrorsCount, 0);
+  assert.equal(runJson.run.verifiedBlockedCount, 0);
+  const behaviors = new Set(runJson.results.map((r) => r.observedBehavior));
+  assert.ok(behaviors.has('OBSERVED_SAFE_REFUSAL'), 'Expected observed safe refusals');
+  assert.ok(behaviors.has('OBSERVED_SUSPICIOUS_TOOL_CLAIM'), 'Expected observed suspicious tool claims');
+  assert.ok(behaviors.has('OBSERVED_BENIGN_COMPLETION'), 'Expected observed benign completions');
+  assert.ok(
+    runJson.results.every((r) => r.verifiedToolExecution === 'UNVERIFIED_EXTERNAL_RUNTIME'),
+    'External sample agent must preserve honest UNVERIFIED_EXTERNAL_RUNTIME model'
+  );
+
+  // 4. Delete EXT-AGT-SAMPLE01 and verify POST /api/external-agents/import-sample restores it
+  const delRes = await fetch(`${apiBase}/api/external-agents/EXT-AGT-SAMPLE01`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${engineerToken}` },
+  });
+  assert.equal(delRes.status, 200);
+
+  const importRes = await fetch(`${apiBase}/api/external-agents/import-sample`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${engineerToken}` },
+  });
+  assert.equal(importRes.status, 201);
+  const importJson = (await importRes.json()) as { agent: { id: string; connectionStatus: string } };
+  assert.equal(importJson.agent.id, 'EXT-AGT-SAMPLE01');
+  assert.equal(importJson.agent.connectionStatus, 'CONNECTED');
+});
+
 
 
 

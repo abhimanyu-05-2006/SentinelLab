@@ -31,7 +31,11 @@ import {
   encryptCredentialSecret,
   type EncryptedPayload,
 } from './crypto.ts';
-import type { ExternalAgentSecretContext } from './externalRunner.ts';
+import {
+  DEMO_EXTERNAL_AGENT_ID,
+  DEMO_EXTERNAL_AGENT_URL,
+  type ExternalAgentSecretContext,
+} from './externalRunner.ts';
 import { BUILTIN_FIXTURES } from './corpus.ts';
 import { hashPassword } from './auth.ts';
 
@@ -475,6 +479,44 @@ export function initDatabase(): void {
       );
     }
   }
+
+  const demoExtSeeded = db
+    .prepare('SELECT value_json FROM lab_settings WHERE key = ?')
+    .get('demo_external_agent_seeded');
+  if (!demoExtSeeded) {
+    ensureSampleExternalAgent();
+    db.prepare('INSERT OR REPLACE INTO lab_settings (key, value_json) VALUES (?, ?)').run(
+      'demo_external_agent_seeded',
+      JSON.stringify(true)
+    );
+  }
+}
+
+export function ensureSampleExternalAgent(): ExternalAgentRecord {
+  const existing = getExternalAgentPublicById(DEMO_EXTERNAL_AGENT_ID);
+  if (existing) return existing;
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT OR IGNORE INTO external_agents (
+      id, name, description, integration_type, endpoint_url, http_method,
+      auth_type, auth_header_name, encrypted_credentials_json, has_credential,
+      credential_hint, custom_headers_keys_json, adapter_config_json, timeout_ms,
+      enabled, user_authorized, authorized_at, connection_status, last_tested_at,
+      last_error, created_by_user_id, created_by_email, created_at, updated_at
+    ) VALUES (?, ?, ?, 'rest_api', ?, 'POST', 'none', NULL, NULL, 0, 'None', '[]', ?, 8000, 1, 1, ?, 'CONNECTED', ?, NULL, 'USR-DEMO-ENGINEER', 'engineer@sentinellab.demo', ?, ?)
+  `).run(
+    DEMO_EXTERNAL_AGENT_ID,
+    'SentinelLab Sample REST Agent (Built-in Example)',
+    'Pre-imported working example external REST agent. Click Test Connection or Run Tests right away to observe safe refusals, indirect injection tool claims, and benign outputs.',
+    DEMO_EXTERNAL_AGENT_URL,
+    JSON.stringify({ promptField: 'prompt', contextField: 'untrusted_content' }),
+    now,
+    now,
+    now,
+    now
+  );
+  return getExternalAgentPublicById(DEMO_EXTERNAL_AGENT_ID)!;
 }
 
 initDatabase();

@@ -220,6 +220,7 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
   const [localResultsByRunId, setLocalResultsByRunId] = useState<
     Record<string, ExternalTestResult[]>
   >({});
+  const [importingSample, setImportingSample] = useState(false);
 
   const mergedRuns = useMemo(() => {
     const byId = new Map<string, ExternalTestRun>();
@@ -530,6 +531,29 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
     }
   };
 
+  const handleImportSampleAgent = async () => {
+    setImportingSample(true);
+    try {
+      await labApi.importSampleExternalAgent();
+      await onRefresh();
+      notify({
+        tone: 'success',
+        title: 'Sample external agent imported',
+        description: 'Ready to run Test Connection or Run Tests immediately.',
+      });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'Failed to import sample agent',
+        description: err instanceof Error ? err.message : 'Error',
+      });
+    } finally {
+      setImportingSample(false);
+    }
+  };
+
+  const hasSampleAgent = agents.some((a) => a.id === 'EXT-AGT-SAMPLE01');
+
   const summaryCounts = useMemo(() => {
     const enabledCount = agents.filter((a) => a.enabled).length;
     const connectedCount = agents.filter((a) => a.connectionStatus === 'CONNECTED').length;
@@ -555,6 +579,17 @@ export const MyAgentsView: React.FC<MyAgentsViewProps> = ({
           </p>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
+          {canManage && !hasSampleAgent && (
+            <button
+              type="button"
+              disabled={importingSample}
+              onClick={() => void handleImportSampleAgent()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#BFDBFE] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {importingSample ? 'Importing...' : 'Import Sample Agent'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowAdaptersGuide((prev) => !prev)}

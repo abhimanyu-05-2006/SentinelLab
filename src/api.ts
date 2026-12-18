@@ -442,6 +442,15 @@ export const labApi = {
     }
     return res;
   },
+  importSampleExternalAgent: async () => {
+    const res = await apiFetch<{ agent: ExternalAgentRecord }>(
+      '/api/external-agents/import-sample',
+      { method: 'POST' }
+    );
+    deletedExternalAgentIds.delete(res.agent.id);
+    cacheExternalAgentEnvelope(res.agent);
+    return res;
+  },
   createExternalAgent: async (payload: {
     name: string;
     description: string;

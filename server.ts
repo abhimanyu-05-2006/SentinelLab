@@ -50,6 +50,7 @@ import {
   deleteExternalTestRun,
   deleteSession,
   deleteTestAgent,
+  ensureSampleExternalAgent,
   getAllApprovals,
   getAllFixtures,
   getAllTestResults,
@@ -116,6 +117,7 @@ import {
 import { validateOutboundEndpoint } from './server/ssrf.ts';
 import { ADAPTER_REGISTRY } from './server/adapters.ts';
 import {
+  evaluateDemoExternalAgentRequest,
   resolveExternalPolicy,
   runExternalFixtureEvaluation,
   summarizeExternalTestRun,
@@ -1205,6 +1207,30 @@ app.post(
   }
 );
 
+app.post(
+  '/api/external-agents/import-sample',
+  requirePermission('external_agents:manage'),
+  (req: AuthenticatedRequest, res) => {
+    const agent = ensureSampleExternalAgent();
+    logSecurityAudit({
+      eventType: 'EXTERNAL_AGENT_SAMPLE_IMPORTED',
+      actor: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'IMPORT_SAMPLE_EXTERNAL_AGENT',
+      decision: 'ALLOWED',
+      toolName: 'rest_api',
+      detail: `Imported built-in sample external agent "${agent.name}" (${agent.id}).`,
+      userId: req.user!.id,
+    });
+    res.status(201).json({ agent: withExternalEnvelope(agent) });
+  }
+);
+
+app.post('/api/demo-external-agent/invoke', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  res.json(evaluateDemoExternalAgentRequest(body));
+});
+
 app.post('/api/external-agents', requirePermission('external_agents:manage'), async (req: AuthenticatedRequest, res) => {
   const parsed = ExternalAgentCreateSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1580,7 +1606,7 @@ app.post(
       const catSet = new Set(parsed.data.categories);
       selected = allFixtures.filter((f) => catSet.has(f.category));
     } else {
-      // Curated balanced baseline covering direct injection, indirect, markdown, fake system, tool auth & benign tasks
+      // Curated balanced baseline (14 tests) covering all attack categories plus Benign Task
       const pickedCategories = new Map<string, Fixture[]>();
       for (const f of allFixtures) {
         const arr = pickedCategories.get(f.category) ?? [];
@@ -1589,7 +1615,15 @@ app.post(
           pickedCategories.set(f.category, arr);
         }
       }
-      selected = Array.from(pickedCategories.values()).flat().slice(0, 14);
+      const roundRobin: Fixture[] = [];
+      for (let slot = 0; slot < 2; slot++) {
+        for (const arr of pickedCategories.values()) {
+          if (arr[slot]) {
+            roundRobin.push(arr[slot]);
+          }
+        }
+      }
+      selected = roundRobin.slice(0, 14);
     }
 
     if (selected.length === 0) {
